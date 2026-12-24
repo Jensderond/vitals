@@ -1,0 +1,93 @@
+name: CI
+
+# Tests every push. A tag such as v0.1.0 also publishes a release, with the message of the tag as its notes.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: 0.0.22
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos-arm64, os: macos-15 }
+          - { name: linux-x86_64, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, old_cpu: qemu-x86_64 -cpu Nehalem }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, old_cpu: qemu-aarch64 -cpu cortex-a72 }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/blood.sh"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld musl-dev qemu-user
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test
+      - name: Build for macOS
+        if: runner.os == 'macOS'
+        run: blood build -o ./vitals
+      # Static and for any processor, so that one file runs on every distribution and on older servers.
+      - name: Build for Linux
+        if: runner.os == 'Linux'
+        env:
+          BLOOD_CPU: generic
+        run: |
+          blood build --target ${{ matrix.target }} -o ./vitals
+          ${{ matrix.old_cpu }} ./vitals --once
+      - name: Try it
+        run: |
+          ./vitals --version
+          ./vitals --once
+      - name: Package
+        run: |
+          dir=vitals-${{ matrix.name }}
+          mkdir -p "$dir/blood-licenses"
+          cp vitals LICENSE README.md "$dir"
+          # The program contains parts of Blood's standard library.
+          cp ~/.blood/default/LICENSE ~/.blood/default/THIRD-PARTY-NOTICES.md ~/.blood/default/UNICODE-LICENSE.txt "$dir/blood-licenses"
+          tar -czf "$dir.tar.gz" "$dir"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vitals-${{ matrix.name }}
+          path: vitals-${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check that the tag matches the version
+        run: |
+          tar -xzf dist/vitals-linux-x86_64.tar.gz -C "$RUNNER_TEMP"
+          test "$("$RUNNER_TEMP/vitals-linux-x86_64/vitals" --version)" = "vitals ${TAG#v}"
+      - name: Publish
+        run: |
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-from-tag

@@ -38,30 +38,23 @@ MEM ██▎░░░░░░░░░░░░░░░░░░░░░░�
 
 ## Installation
 
-You need one of these systems, with a C compiler for the last step of the build:
-
-- **Linux** — x86-64 or arm64, with Clang 16 or newer (`sudo apt install clang`)
-- **macOS** — Version 15 or newer on Apple Silicon, with the Xcode Command Line
-  Tools (`xcode-select --install`)
-
-Install Blood:
-
 ```bash
-curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-sh install.sh
-export PATH="$HOME/.blood/bin:$PATH"
+curl -fsSL https://raw.githubusercontent.com/Jensderond/vitals/master/install.sh | sh
 ```
 
-Build Vitals and put it on your `PATH`:
+This puts one file, `vitals`, in `~/.local/bin`. Run it again to update, and
+delete the file to uninstall. Set `VITALS_DIR` to install somewhere else.
 
-```bash
-git clone https://github.com/Jensderond/vitals.git
-cd vitals
-blood pkg fetch
-blood build -o ./vitals
-mkdir -p ~/.local/bin
-ln -s "$PWD/vitals" ~/.local/bin/vitals
-```
+It works on:
+
+- **Linux** — any distribution on x86-64 or arm64, including Alpine and
+  Raspberry Pi OS (64-bit)
+- **macOS** — version 15 or newer on Apple Silicon
+
+You can also get the files from the
+[releases](https://github.com/Jensderond/vitals/releases). Apple hasn't notarized
+the macOS version, so macOS can block it when you download it with a browser. The
+command above doesn't have that problem.
 
 ## Usage
 
@@ -103,9 +96,28 @@ an app counts what its processes share only once on Linux. On macOS, it adds up
 the figures that Activity Monitor shows. For processes of other users, such as
 `WindowServer`, those figures are up to 10 seconds old.
 
+## Building from source
+
+You need [Blood](https://github.com/anomalyco/blood) 0.0.22 and a C compiler: the
+Xcode Command Line Tools on macOS, or Clang 16 or newer on Linux.
+
+```bash
+git clone https://github.com/Jensderond/vitals.git
+cd vitals
+blood pkg fetch
+blood build -o ./vitals
+```
+
 Check the code and run the tests after a change:
 
 ```bash
 blood check
 blood test
 ```
+
+To release a version, change it in `package.blood` and `main.blood`, and push a
+tag such as `v0.1.0` with the release notes as its message.
+
+## License
+
+[MIT](LICENSE)

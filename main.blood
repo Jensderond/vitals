@@ -1,12 +1,16 @@
 /// Entry point: `vitals` opens the live screen and `vitals --once` prints one reading.
 namespace vitals
 
+/// The same as `version` in `package.blood`.
+const VERSION: str = "0.1.0"
+
 const USAGE: str = """
     vitals: what is using your CPU and memory, on a small screen
 
-      vitals         live view
-      vitals --once  print the top 10 and exit
-      vitals --help  show this text
+      vitals            live view
+      vitals --once     print the top 10 and exit
+      vitals --version  show the version
+      vitals --help     show this text
 
     Keys: up/down select, enter details, esc back, c sort by CPU,
     m sort by memory, a sort by age, g group by app or list processes,
@@ -60,6 +64,9 @@ pub fn main() -> u8 {
             if args.len() == 1 && args[0] == "--once" { return run_once() }
             if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
                 return try { std.sys.Stdio.write_out(USAGE)?; 0 } catch { std.sys.IoError { .. } => 1 }
+            }
+            if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+                return try { std.sys.Stdio.write_out("vitals $VERSION\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
             }
             std.sys.Stdio.eprintln("vitals: unknown option. Try vitals --help.")
             return 2

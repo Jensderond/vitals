@@ -7,35 +7,11 @@ screen. With more room it becomes a dashboard with graphs, disks, and network. I
 runs on Linux and macOS and is written in
 [Blood](https://github.com/anomalyco/blood).
 
-```text
-webserver             up 12d 0h  load 2.31
-CPU ███████████▊░░░░░░░░░░░░░░░░░░░░░░ 35%
-    █▄▃▂▂▂                         6 cores
-MEM ██████████▎░░░░░░░░░░░░░░░░ 5.9G/15.6G
-APP                            CPU▾   MEM
-node x3                        164%   1.3G
-postgres x3                     22%   726M
-java                            16%   1.8G
-redis-server                     3%   148M
-dockerd                          2%    96M
-nginx x2                         2%    46M
-c:cpu m:mem a:age g:split q:quit
-```
+![The dashboard on a big terminal: CPU history and cores at the top, memory, disks and network at the left, and a list of apps with their CPU, memory and age at the right](docs/dashboard.png)
 
-Tap an app, or press Enter, to see its processes:
+On a phone, tap an app to see its processes, and tap a process to stop it:
 
-```text
- ← Back  node
-CPU ██████▎░░░░░░░░░░░░░░░░ 1.6 of 6 cores
-MEM ██▎░░░░░░░░░░░░░░░░░░░░░░░░░ 1.3G (8%)
-  CPU▾   MEM  PID        AGE
-  124%   612M 2210        5h sleeping
-  node /srv/shop/server.js
-   31%   388M 2214        5h sleeping
-  node /srv/shop/worker.js --queue mail
-    9%   341M 2231       12d sleeping
-  node /srv/shop/worker.js --queue images
-```
+![Three phone screens: the list of apps, the processes of one app, and one process with buttons to stop it or cancel](docs/phone.png)
 
 ## Installation
 

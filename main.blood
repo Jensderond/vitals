@@ -13,6 +13,7 @@ const USAGE: str = """
     You can also tap rows, column titles and the bottom line.
 
     100% CPU is one full core, so an app can go above 100%.
+
     """
 
 /// How often the screen checks whether a new sample is due.

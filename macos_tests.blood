@@ -22,6 +22,24 @@ test "cpu times also parse with a decimal comma" {
     assert parse_cpu_time("") == 0
 }
 
+test "top gives memory in every unit" {
+    let memory = parse_top_memory("""
+        Processes: 864 total, 4 running, 860 sleeping, 4621 threads
+        2026/12/24 10:43:53
+        PhysMem: 42G used (3639M wired, 70M compressor), 5035M unused.
+
+        PID    MEM
+        190    1486M+
+        164    3024K-
+        77     2G
+        5      0B
+        """)
+    assert memory.len() == 3
+    assert memory.get(190)? == 1486 * 1024
+    assert memory.get(164)? == 3024
+    assert memory.get(77)? == 2 * 1_048_576
+}
+
 test "commands keep their arguments" {
     let commands = parse_ps_commands("    1 /sbin/launchd\n  412 /usr/bin/node  x.js --port 80\n")
     assert commands.get(412)? == "/usr/bin/node  x.js --port 80"

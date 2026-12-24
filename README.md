@@ -84,7 +84,8 @@ You can tap apps, column titles, and the bottom line, or use these keys:
 
 A CPU figure of 100% is one full core, so an app can go above it. The memory of
 an app counts what its processes share only once on Linux. On macOS, it adds up
-the figures that Activity Monitor shows.
+the figures that Activity Monitor shows. For processes of other users, such as
+`WindowServer`, those figures are up to 10 seconds old.
 
 Check the code and run the tests after a change:
 

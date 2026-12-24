@@ -60,6 +60,7 @@ pub struct Sampler {
     priv ticks: Vec<CpuTicks> = []
     priv clock: u64 = 0
     priv mach: MachPorts = MachPorts {}
+    priv footprints: Footprints = Footprints {}
 }
 
 pub fn Sampler.open() -> Sampler needs { std.sys.Fs, std.sys.Process, std.sys.Clock, MacSys } {
@@ -79,7 +80,7 @@ pub fn Sampler.problem(s: Sampler) -> Option<str> {
 /// Takes a reading. CPU usage covers the time since the previous one.
 pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, MacSys } {
     let is_mac = std.os.target() is .MacOs
-    let r = if is_mac { read_macos(mut s.mach) } else { read_linux() }
+    let r = if is_mac { read_macos(mut s.mach, mut s.footprints) } else { read_linux() }
     let had_previous = s.ticks.len() > 0 && s.ticks.len() == r.ticks.len()
     let elapsed = if had_previous { r.clock.saturating_sub(s.clock) } else { 0 }
     if had_previous {

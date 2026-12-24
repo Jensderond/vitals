@@ -2,6 +2,10 @@
 ///
 /// The process list comes from `ps`, because macOS lets only `ps` and root see the CPU and memory of
 /// other users' processes, such as `WindowServer`. The load of each core comes from the kernel.
+///
+/// The memory that `ps` prints is not what Activity Monitor shows: it leaves out graphics memory and
+/// counts mapped files. The kernel tells the right figure for the user's own processes only, so the
+/// rest comes from `top`, which runs as root.
 namespace vitals
 
 /// What `proc_pid_rusage` fills in: `struct rusage_info_v0`, 12 words of 8 bytes.
@@ -39,6 +43,15 @@ pub struct MachPorts {
     task: u32 = 0
 }
 
+/// `top` takes a quarter of a second of CPU time, so its figures are used for this long.
+priv const FOOTPRINTS_NS: u64 = 10_000_000_000
+
+/// What `top` said about the memory of each process, in KiB.
+pub struct Footprints {
+    priv read_at: u64 = 0
+    priv by_pid: Map<u64, u64> = Map.new()
+}
+
 /// Runs a system program and returns what it prints, or `""` when it fails.
 pub fn run_or_empty(argv: Vec<str>) -> str needs { std.sys.Process } {
     let cmd = std.sys.argv_command(argv)
@@ -57,7 +70,9 @@ pub fn ps_processes() -> Vec<str> {
 
 pub fn ps_commands() -> Vec<str> { ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", "args="].to_vec() }
 
-pub fn read_macos(mut ports: MachPorts) -> Reading needs { std.sys.Process, std.sys.Clock, MacSys } {
+pub fn top_memory() -> Vec<str> { ["/usr/bin/top", "-l", "1", "-F", "-stats", "pid,mem"].to_vec() }
+
+pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading needs { std.sys.Process, std.sys.Clock, MacSys } {
     let info = run_or_empty([
         "/usr/sbin/sysctl", "hw.memsize", "vm.loadavg", "vm.swapusage", "kern.boottime", "kern.hostname",
     ].to_vec())
@@ -65,9 +80,21 @@ pub fn read_macos(mut ports: MachPorts) -> Reading needs { std.sys.Process, std.
     let used_kb = parse_vm_stat(run_or_empty(["/usr/bin/vm_stat"].to_vec()))
     memory.available_kb = memory.total_kb.saturating_sub(used_kb)
     let procs = parse_ps(run_or_empty(ps_processes()))
-    for p in mut procs {
-        let footprint = footprint_kb(p.pid)
-        if footprint > 0 { p.mem_kb = footprint }
+    // Right after `ps`, because the CPU times are from this moment and `top` can take a while.
+    let clock = std.sys.Clock.now()
+    let others: Vec<u64> = []
+    for i in 0..procs.len() {
+        let own = footprint_kb(procs[i].pid)
+        if own > 0 { procs[i].mem_kb = own } else { others.push(i) }
+    }
+    if others.len() > 0 {
+        if footprints.read_at == 0 || clock.saturating_sub(footprints.read_at) >= FOOTPRINTS_NS {
+            footprints.by_pid = parse_top_memory(run_or_empty(top_memory()))
+            footprints.read_at = clock
+        }
+        for i in others {
+            if footprints.by_pid.lookup(procs[i].pid) is .Some(kb) { procs[i].mem_kb = kb }
+        }
     }
     let hostname = sysctl_value(info, "kern.hostname")
     Reading {
@@ -75,7 +102,7 @@ pub fn read_macos(mut ports: MachPorts) -> Reading needs { std.sys.Process, std.
         uptime: (std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000).saturating_sub(parse_boot_time(info)),
         host: hostname[0..hostname.find(".") ?? hostname.len()].clone(),
         // `ps` counts hundredths of a second and the clock counts nanoseconds.
-        clock: std.sys.Clock.now(), clock_rate: 10_000_000, procs,
+        clock, clock_rate: 10_000_000, procs,
     }
 }
 
@@ -83,7 +110,7 @@ pub fn read_macos_commands() -> Map<u64, str> needs { std.sys.Process } {
     parse_ps_commands(run_or_empty(ps_commands()))
 }
 
-/// The memory figure that Activity Monitor shows, or 0 for other users' processes.
+/// The memory figure that Activity Monitor shows, or 0 when the kernel won't tell, as for other users' processes.
 priv fn footprint_kb(pid: u64) -> u64 needs { MacSys } {
     if !(std.os.target() is .MacOs) { return 0 }
     let info = RusageV0 { words: [0u64; 12] }
@@ -160,6 +187,27 @@ pub fn parse_ps(text: str) -> Vec<ProcReading> {
             pid, comm, state: words[1][0..1].clone(), time: parse_cpu_time(words[3]),
             mem_kb: std.num.parse_u64(words[2]) ?? 0,
         })
+    }
+    out
+}
+
+/// A size that `top` prints, in KiB: `1486M+`, `3024K` or `0B`. The sign tells whether it changed.
+priv fn top_size_kb(text: str) -> u64 {
+    let size = hundredths(text) / 100
+    if text.contains("G") { size * 1_048_576 } else if text.contains("M") { size * 1024 } else if text.contains("K") { size } else { size / 1024 }
+}
+
+/// Reads the table of `top_memory`, which comes after lines about the whole system.
+pub fn parse_top_memory(text: str) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    let in_table = false
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 { continue }
+        if words[0] == "PID" { in_table = true; continue }
+        let pid = std.num.parse_u64(words[0]) ?? 0
+        let kb = top_size_kb(words[1])
+        if in_table && pid > 0 && kb > 0 { out.insert(pid, kb) }
     }
     out
 }

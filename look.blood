@@ -1,0 +1,568 @@
+/// Other designs of the same screens. In each of them color has one job:
+///
+/// - `Chart` is a bedside monitor on paper. Everything is ink, and red means that something is wrong.
+/// - `Blood` is the same monitor at night. Everything is a shade of red, and what is wrong is a filled tile.
+/// - `Thermal` is a heat camera. Color is how hard something works, and nothing else.
+namespace vitals
+
+@derive(Copy, Eq, Show)
+pub enum Look { Classic, Chart, Blood, Thermal }
+
+pub fn Look.next(look: Look) -> Look {
+    match look { .Classic => .Chart, .Chart => .Blood, .Blood => .Thermal, .Thermal => .Classic }
+}
+
+pub fn Look.parse(name: str) -> Option<Look> {
+    if name == "classic" { .Some(.Classic) } else if name == "chart" { .Some(.Chart) } else if name == "blood" { .Some(.Blood) } else if name == "thermal" { .Some(.Thermal) } else { .None }
+}
+
+/// The colors of a look. It paints its own background, so that it looks the same in every terminal.
+@derive(Copy)
+pub struct Skin {
+    pub look: Look
+    pub ground: tui.Color
+    pub panel: tui.Color
+    pub ink: tui.Color
+    pub soft: tui.Color
+    /// The empty part of a bar, and the squares of the paper.
+    pub track: tui.Color
+    pub accent: tui.Color
+    pub danger: tui.Color
+    pub selected: tui.Color
+    pub selected_ink: tui.Color
+    pub selected_soft: tui.Color
+    pub selected_danger: tui.Color
+    /// The second line on the paper, for what goes out.
+    pub second: tui.Color
+}
+
+pub fn Look.skin(look: Look) -> Skin {
+    match look {
+        .Thermal => Skin {
+            look, ground: tui.Color.hex(0x0d0914), panel: tui.Color.hex(0x181022), ink: tui.Color.hex(0xf3e9f5), soft: tui.Color.hex(0xa292b0),
+            track: tui.Color.hex(0x2a1e38), accent: tui.Color.hex(0xffb454), danger: tui.Color.hex(0xff6b5e), selected: tui.Color.hex(0x35254a),
+            selected_ink: tui.Color.hex(0xffffff), selected_soft: tui.Color.hex(0xb9abc6), selected_danger: tui.Color.hex(0xff6b5e), second: tui.Color.hex(0xffb454),
+        },
+        .Blood => Skin {
+            look, ground: tui.Color.hex(0x0f0506), panel: tui.Color.hex(0x1d090c), ink: tui.Color.hex(0xf0d9d4), soft: tui.Color.hex(0xad7f7c),
+            track: tui.Color.hex(0x47171b), accent: tui.Color.hex(0xff3b47), danger: tui.Color.hex(0xc30f23), selected: tui.Color.hex(0x4d0e17),
+            selected_ink: tui.Color.hex(0xffffff), selected_soft: tui.Color.hex(0xd6a5a2), selected_danger: tui.Color.hex(0xe0162c), second: tui.Color.hex(0xd9b3a8),
+        },
+        _ => Skin {
+            look, ground: tui.Color.hex(0xfcf8f8), panel: tui.Color.hex(0xfcf8f8), ink: tui.Color.hex(0x1b1b1f), soft: tui.Color.hex(0x6b6670),
+            track: tui.Color.hex(0xecc9cb), accent: tui.Color.hex(0x1b1b1f), danger: tui.Color.hex(0xc8102e), selected: tui.Color.hex(0x1b1b1f),
+            selected_ink: tui.Color.hex(0xfcf8f8), selected_soft: tui.Color.hex(0xb9b4bd), selected_danger: tui.Color.hex(0xff8a94), second: tui.Color.hex(0x2f63b5),
+        },
+    }
+}
+
+/// From cold to hot, as a heat camera shows it.
+pub fn heat(level: u64) -> tui.Color {
+    let stops = [stop(0, 0x2b1a4a), stop(120, 0x4a1f78), stop(300, 0x8f2585), stop(500, 0xd83a62), stop(720, 0xf77f2f), stop(880, 0xfdc04a), stop(1000, 0xfff4bf)].to_vec()
+    let shade = std.num.min(level, 1000) * SHADES / 1000 * 1000 / SHADES
+    let i: u64 = 1
+    while i + 1 < stops.len() && stops[i].at < shade { i += 1 }
+    let a = stops[i - 1]
+    let b = stops[i]
+    let part = shade.saturating_sub(a.at)
+    let whole = b.at - a.at
+    tui.Color.rgb(((a.r * (whole - part) + b.r * part) / whole).to_u8(), ((a.g * (whole - part) + b.g * part) / whole).to_u8(), ((a.b * (whole - part) + b.b * part) / whole).to_u8())
+}
+
+/// Characters that each have a color and a background. Neighbours that look the same become one piece.
+pub struct Brush {
+    text: str = ""
+    ink: tui.Color = tui.Color {}
+    ground: tui.Color = tui.Color {}
+    bold: bool = false
+}
+
+pub fn Brush.add(mut b: Brush, mut v: tui.View<Msg>, char: u32, ink: tui.Color, ground: tui.Color, bold: bool = false) {
+    if (ink != b.ink && char != ' ') || ground != b.ground || bold != b.bold {
+        b.finish(mut v)
+        b.ink = ink
+        b.ground = ground
+        b.bold = bold
+    }
+    std.text.push_char(mut b.text, std.text.Char(char))
+}
+
+pub fn Brush.finish(mut b: Brush, mut v: tui.View<Msg>) {
+    if b.text.len() > 0 { v.span(b.text, .{ foreground: b.ink, background: b.ground, bold: b.bold }) }
+    b.text = ""
+}
+
+priv fn strip(width: u64) -> tui.TextOptions { tui.TextOptions { width: .Fixed(width.to_u16()), height: .Fixed(1) } }
+
+/// A level in permille as a bar, in the way of the look.
+pub fn skin_bar(mut v: tui.View<Msg>, skin: Skin, level: u64, width: u64, ink: tui.Color) {
+    let eighths = std.num.min(level, 1000) * width * 8 / 1000
+    v.rich(strip(width)) { mut v =>
+        let b = Brush {}
+        for x in 0..width {
+            let filled = std.num.min(eighths.saturating_sub(x * 8), 8)
+            if skin.look != .Thermal {
+                // Thick over thin, as if drawn with a pen.
+                if filled >= 4 { b.add(mut v, 0x2501, ink, tui.Color {}) } else { b.add(mut v, 0x2500, skin.track, tui.Color {}) }
+            } else {
+                let color = heat((x + 1) * 1000 / width)
+                // Not as high as the line, so that bars below each other stay apart.
+                b.add(mut v, 0x2586, if filled >= 4 { color } else { skin.track }, tui.Color {})
+            }
+        }
+        b.finish(mut v)
+    }
+}
+
+/// `CPU ━━━━━────  45%`
+pub fn skin_meter(mut v: tui.View<Msg>, skin: Skin, cols: u16, label: str, level: u64, value: str, ink: tui.Color) {
+    let width = cols.to_u64().saturating_sub(value.len() + 5)
+    v.row(ONE_LINE) { mut v =>
+        v.text(label, .{ bold: true, width: .Fixed(3), foreground: skin.ink })
+        skin_bar(mut v, skin, level, width, ink)
+        v.text(value, .{ foreground: skin.ink })
+    }
+}
+
+/// Figures of 3 by 5 dots.
+priv fn digit(char: u32) -> str {
+    let digits = ["111101101101111", "010110010010111", "111001111100111", "111001111001111", "101101111001001", "111100111001111", "111100111101111", "111001001001001", "111101111101111", "111101111001111"]
+    if char >= '0' && char <= '9' { digits[(char - '0').to_u64()].clone() } else if char == '%' { "101001010100101" } else { "000000000000000" }
+}
+
+/// Text in big figures: 3 lines high, or 5 when `double`.
+pub fn big_figures(text: str, double: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    for y in 0..(if double { 5u64 } else { 3 }) {
+        let line = ""
+        for char in text.chars() {
+            let dots = digit(char)
+            for x in 0..3u64 {
+                if double { line.push(if dots.byte(y * 3 + x) == '1' { "██" } else { "  " }) } else {
+                    let above = dots.byte(y * 6 + x) == '1'
+                    let below = y < 2 && dots.byte(y * 6 + 3 + x) == '1'
+                    line.push(if above && below { "█" } else if above { "▀" } else if below { "▄" } else { " " })
+                }
+            }
+            line.push(if double { "  " } else { " " })
+        }
+        lines.push(line)
+    }
+    lines
+}
+
+pub fn draw_figures(mut v: tui.View<Msg>, text: str, double: bool, ink: tui.Color) {
+    for line in big_figures(text, double) { v.text(line, .{ foreground: ink, height: .Fixed(1) }) }
+}
+
+/// Columns of solid blocks, one per sample, with the newest at the right.
+pub fn draw_columns(mut v: tui.View<Msg>, skin: Skin, history: Vec<u64>, max: u64, width: u64, height: u64, ink: tui.Color) {
+    for line in 0..height {
+        let below = (height - 1 - line) * 8
+        v.rich(strip(width)) { mut v =>
+            let b = Brush {}
+            for x in 0..width {
+                let value = std.num.min(graph_value(history, x, width), max)
+                let has_value = x + history.len() >= width
+                let eighths = if !has_value { 0 } else { std.num.max(value * height * 8 / std.num.max(max, 1), 1) }
+                let filled = std.num.min(eighths.saturating_sub(below), 8)
+                let color = if skin.look == .Thermal { heat(200 + permille(value, max) * 4 / 5) } else { ink }
+                b.add(mut v, if filled == 0 { ' ' } else { 0x2580 + filled.to_u32() }, color, tui.Color {})
+            }
+            b.finish(mut v)
+        }
+    }
+}
+
+/// The highest value that a graph of `count` samples shows.
+priv fn peak_of(history: Vec<u64>, count: u64, least: u64) -> u64 {
+    let peak = least
+    for at in history.len().saturating_sub(count)..history.len() { peak = std.num.max(peak, history[at]) }
+    peak
+}
+
+priv fn latest_rate(history: Vec<u64>) -> str { if history.len() > 0 { fmt_rate(history[history.len() - 1]) } else { "..." } }
+
+/// The network in one direction, in `height` lines: next to its graph in one line, and above it in more.
+pub fn skin_traffic(mut v: tui.View<Msg>, skin: Skin, arrow: str, label: str, history: Vec<u64>, total: u64, cols: u16, height: u64, ink: tui.Color) {
+    let width = cols.to_u64()
+    if height < 2 {
+        v.row(ONE_LINE) { mut v =>
+            v.text("$arrow ${latest_rate(history)}", .{ bold: true, width: .Fixed(9), foreground: skin.ink })
+            draw_columns(mut v, skin, history, peak_of(history, width, QUIET_TRAFFIC), width - 10, 1, ink)
+        }
+        return
+    }
+    v.row(ONE_LINE) { mut v =>
+        v.text("$arrow ${latest_rate(history)}", .{ bold: true, width: .Fill, foreground: skin.ink })
+        v.text("${fmt_kb(total / 1024)} $label", .{ foreground: skin.soft })
+    }
+    draw_columns(mut v, skin, history, peak_of(history, width, QUIET_TRAFFIC), width, height - 1, ink)
+}
+
+/// `/srv/data  ██████░░  774G/915G  85%`
+pub fn skin_disk(mut v: tui.View<Msg>, skin: Skin, disk: Disk, cols: u16, ink: tui.Color) {
+    let load = std.num.min(permille(disk.used_kb, disk.total_kb), 1000)
+    let full = load >= DISK_FULL
+    v.row(ONE_LINE) { mut v =>
+        v.text_untrusted(disk.mount, .{ width: .Fixed(cols / 3), cut: .Left, foreground: skin.ink })
+        skin_bar(mut v, skin, load, cols.to_u64() - cols.to_u64() / 3 - 18, ink)
+        v.text("${fmt_kb(disk.used_kb)}/${fmt_kb(disk.total_kb)}", .{ width: .Fixed(11), align: .End, foreground: skin.soft })
+        v.text(fmt_percent(load), .{ width: .Fixed(4), align: .End, bold: full, foreground: skin.ink })
+    }
+}
+
+/// From here on, `Chart` and `Blood` make a figure stand out: most of one core, a tenth of all memory, most of the
+/// machine, and a disk that is almost full.
+priv const APP_BUSY: u64 = 800
+priv const APP_BIG: u64 = 100
+priv const MACHINE_BUSY: u64 = 850
+priv const DISK_FULL: u64 = 800
+
+pub fn State.cpu_text(s: State) -> str { if s.sampler.ready { fmt_percent(s.sampler.cpu) } else { "..." } }
+
+pub fn State.mem_text(s: State) -> str { "${fmt_kb(s.sampler.memory.used_kb())}/${fmt_kb(s.sampler.memory.total_kb)}" }
+
+/// `webserver       up 40d 0h  load 3.06 2.41 1.98`
+pub fn skin_header(s: State, mut v: tui.View<Msg>, skin: Skin, wide: bool) {
+    v.row(ONE_LINE) { mut v =>
+        v.text_untrusted(s.sampler.host, .{ bold: true, width: .Fill, foreground: skin.ink })
+        v.text("up ${fmt_uptime(s.sampler.uptime)}  load ${if wide { s.sampler.load.clone() } else { first_word(s.sampler.load) }}", .{ foreground: skin.soft })
+    }
+}
+
+/// Draws the screen in the look that the user chose.
+pub fn draw_look(mut s: State, mut v: tui.View<Msg>) {
+    let skin = s.look.skin()
+    let wide = s.shows_dashboard(v.cols, v.rows)
+    let theme = tui.Theme { base: skin.ground, selected: skin.selected, border: skin.track, mode: if skin.look == .Chart { .Light } else { .Dark }, ..v.theme() }
+    let _ = v.swap_theme(theme)
+    // A phone has no columns to spare for a margin.
+    let margin: u8 = if wide { if skin.look == .Thermal { 1 } else { 2 } } else { 0 }
+    let area = Area { cols: v.cols - margin.to_u16() * 2, rows: v.rows, max_width: v.cols }
+    v.col(tui.Box { width: .Fill, height: .Fill, background: skin.ground, padding: tui.Insets { left: margin, right: margin } }) { mut v =>
+        if wide {
+            match skin.look {
+                .Thermal => draw_thermal(mut s, mut v, skin, area),
+                _ => draw_chart(mut s, mut v, skin, area),
+            }
+        } else {
+            // As on the dashboard, but in a narrow column.
+            v.col(tui.Box { width: .Fill, height: .Fill, max_width: MAX_WIDTH }) { mut v =>
+                let narrow = Area { cols: std.num.min(area.cols, MAX_WIDTH), rows: area.rows, max_width: MAX_WIDTH }
+                if s.detail is .Some(_) { skin_main(mut s, mut v, skin, narrow) } else {
+                    let used = if narrow.rows < 12 { skin_line(s, mut v, skin); 1 } else {
+                        match skin.look {
+                            .Thermal => draw_thermal_top(s, mut v, skin, narrow),
+                            _ => draw_chart_top(s, mut v, skin, narrow),
+                        }
+                    }
+                    skin_main(mut s, mut v, skin, Area { cols: narrow.cols, rows: narrow.rows - used.to_u16(), max_width: MAX_WIDTH })
+                }
+            }
+        }
+    }
+}
+
+/// The system in one line, for a phone with its keyboard open.
+priv fn skin_line(s: State, mut v: tui.View<Msg>, skin: Skin) {
+    v.row(ONE_LINE) { mut v =>
+        v.text("CPU", .{ foreground: skin.soft })
+        v.text(s.cpu_text(), .{ bold: true, foreground: skin.ink })
+        v.text("MEM", .{ foreground: skin.soft })
+        v.text(s.mem_text(), .{ bold: true, foreground: skin.ink })
+    }
+}
+
+/// The list, or the details when they are open.
+pub fn skin_main(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
+    if s.detail is .Some(key) {
+        let key = key.clone()
+        skin_detail(mut s, mut v, skin, area, key)
+    } else { skin_list(mut s, mut v, skin, area) }
+}
+
+priv fn skin_title(mut v: tui.View<Msg>, skin: Skin, title: str, width: u16, sort: Sort, active: bool) {
+    v.text(if active { "$title▾" } else { "$title " }, .{ width: .Fixed(width), align: .End, bold: active, foreground: if active { skin.accent } else { skin.soft } })
+    v.on_click(.SortBy(sort))
+}
+
+/// A figure in the list. In `Thermal` it is a tile as hot as the figure, so that the columns read as a heat map.
+priv fn skin_figure(mut v: tui.View<Msg>, skin: Skin, text: str, level: u64, alarm: bool, selected: bool, idle: bool) {
+    let plain = if selected { skin.selected_ink } else if idle { skin.soft } else { skin.ink }
+    if skin.look == .Thermal {
+        v.text("$text ", .{ width: .Fixed(7), align: .End, bold: level > 600, background: if idle { tui.Color {} } else { heat(level) }, foreground: if level > 600 { skin.ground } else if idle { skin.soft } else { skin.ink } })
+    } else if alarm {
+        let red = if selected { skin.selected_danger } else { skin.danger }
+        if skin.look == .Blood {
+            v.row(tui.Box { width: .Fixed(7), height: .Fixed(1), justify: .End }) { mut v => v.text(" $text", .{ bold: true, background: red, foreground: skin.selected_ink }) }
+        } else { v.text(text, .{ width: .Fixed(7), align: .End, bold: true, foreground: red }) }
+    } else { v.text(text, .{ width: .Fixed(7), align: .End, bold: level > 600, foreground: plain }) }
+}
+
+priv const BAR_COLUMN: u64 = 14
+/// The bottom line with every key, also the ones that only a big screen has, is this wide.
+priv const ALL_KEYS: u16 = 60
+
+priv fn skin_list(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
+    let has_footer = s.page_rows(v.rows)
+    let has_notice = has_footer && s.notice.len() > 0
+    let has_search = s.searching || !s.query.is_empty()
+    let has_hints = has_footer && !s.searching
+    let used: u64 = 1 + (if has_hints { 1 } else { 0 }) + (if has_search { 1 } else { 0 }) + (if has_notice { 1 } else { 0 })
+    s.keep_in_view(std.num.max(area.rows.to_u64().saturating_sub(used), 1))
+
+    let by_age = s.sort == .Age
+    let show_cpu = !by_age || area.cols >= THREE_FIGURES
+    let show_age = by_age || area.cols >= THREE_FIGURES
+    let show_command = area.cols >= WITH_COMMAND && s.shows_dashboard(v.cols, v.rows)
+    let show_threads = show_command && s.rows.len() > 0 && s.rows[0].threads > 0
+    let show_bars = show_command && skin.look != .Thermal && area.cols >= 90
+    let name_width: tui.Sizing = if show_command { .Fixed(std.num.clamp(area.cols / 4, 18, 32)) } else { .Fill }
+    let line = tui.Box { gap: if skin.look == .Thermal { 0 } else { 1 }, ..ONE_LINE }
+    v.row(line) { mut v =>
+        let title = if s.grouped { if by_age { "YOUR APPS" } else { "APP" } } else if by_age { "YOUR PROCESSES" } else { "PROCESS" }
+        v.text(title, .{ foreground: skin.soft, width: name_width })
+        v.on_click(.ToggleGroup)
+        if show_command { v.text("COMMAND", .{ foreground: skin.soft, width: .Fill }) }
+        if show_threads { v.text("THR ", .{ foreground: skin.soft, width: .Fixed(THREADS_WIDTH), align: .End }) }
+        if show_bars { v.text("ONE CORE", .{ foreground: skin.soft, width: .Fixed(BAR_COLUMN.to_u16()) }) }
+        if show_cpu { skin_title(mut v, skin, "CPU", 7, .Cpu, s.sort == .Cpu) }
+        skin_title(mut v, skin, "MEM", 7, .Mem, s.sort == .Mem)
+        if show_age { skin_title(mut v, skin, "AGE", AGE_WIDTH, .Age, by_age) }
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if s.rows.len() == 0 && !s.query.is_empty() { v.text(if by_age { "Nothing you started matches." } else { "Nothing matches." }, .{ foreground: skin.soft }) }
+        for i in s.top..std.num.min(s.top + s.page, s.rows.len()) {
+            let selected = i == s.selected
+            let ink = if selected { skin.selected_ink } else { skin.ink }
+            let soft = if selected { skin.selected_soft } else { skin.soft }
+            let cpu = s.rows[i].cpu
+            let mem = permille(s.rows[i].mem_kb, s.sampler.memory.total_kb)
+            v.row(tui.Box { background: if selected { skin.selected } else { tui.Color {} }, ..line }) { mut v =>
+                v.row(tui.Box { clip: true, width: name_width, ..ONE_LINE }) { mut v =>
+                    v.text_untrusted(s.rows[i].name, .{ bold: selected, foreground: ink, width: if s.grouped { .Hug } else { .Fill } })
+                    if s.grouped && s.rows[i].count > 1 { v.text("x${s.rows[i].count}", .{ foreground: soft }) }
+                    if !s.grouped { v.text("${s.rows[i].key} ", .{ foreground: soft }) }
+                }
+                if show_command { v.text_untrusted(s.rows[i].command, .{ width: .Fill, foreground: soft }) }
+                if show_threads { v.text("${s.rows[i].threads} ", .{ width: .Fixed(THREADS_WIDTH), align: .End, foreground: soft }) }
+                if show_bars { skin_bar(mut v, Skin { track: if selected && skin.look == .Chart { tui.Color.hex(0x55525a) } else { skin.track }, ..skin }, cpu, BAR_COLUMN, if skin.look == .Blood { skin.accent } else if cpu >= APP_BUSY { if selected { skin.selected_danger } else { skin.danger } } else { ink }) }
+                if show_cpu { skin_figure(mut v, skin, if s.sampler.ready { fmt_percent(cpu) } else { "..." }, std.num.min(cpu, 1000), cpu >= APP_BUSY, selected, cpu < 5) }
+                skin_figure(mut v, skin, fmt_kb(s.rows[i].mem_kb), std.num.min(mem * 7, 1000), mem >= APP_BIG, selected, mem < 3)
+                if show_age { v.text(fmt_age(s.rows[i].age), .{ width: .Fixed(AGE_WIDTH), align: .End, foreground: if by_age { ink } else { soft } }) }
+            }
+            v.on_click(.Open(i))
+        }
+    }
+    if has_notice { v.text(s.notice, .{ width: .Fill, foreground: skin.accent }) }
+    if has_search { skin_search(mut s, mut v, skin, area) }
+    if has_hints {
+        let keys = area.cols >= LIST_KEYS
+        v.row(ONE_LINE) { mut v =>
+            skin_hint(mut v, skin, keys, "c", "cpu", .SortBy(.Cpu))
+            skin_hint(mut v, skin, keys, "m", "mem", .SortBy(.Mem))
+            skin_hint(mut v, skin, keys, "a", "age", .SortBy(.Age))
+            skin_hint(mut v, skin, keys, "g", if s.grouped { "split" } else { "group" }, .ToggleGroup)
+            if s.has_room { skin_hint(mut v, skin, keys, "d", if s.compact { "dashboard" } else { "compact" }, .ToggleDashboard) }
+            if area.cols >= ALL_KEYS { skin_hint(mut v, skin, keys, "t", "look", .NextLook) }
+            if area.cols >= LIST_WORDS { skin_hint(mut v, skin, keys, "/", "find", .Search) }
+            skin_hint(mut v, skin, keys, "q", "quit", .Quit)
+        }
+    }
+}
+
+/// Whether the screen is high enough for the bottom line.
+priv fn State.page_rows(s: State, rows: u16) -> bool { rows >= 12 }
+
+priv fn skin_hint(mut v: tui.View<Msg>, skin: Skin, keys: bool, key: str, label: str, msg: Msg) {
+    v.rich { mut v =>
+        if keys { v.span("$key ", .{ foreground: skin.accent, bold: true }) }
+        v.span(label, .{ foreground: skin.soft })
+    }
+    v.on_click(msg)
+}
+
+priv fn skin_search(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
+    let keys = area.cols >= NARROW
+    let width = area.cols.to_u64().saturating_sub(if keys { 12 } else { 8 }).to_u16()
+    v.row(tui.Box { background: skin.panel, ..ONE_LINE }) { mut v =>
+        v.text("/", .{ foreground: skin.accent, bold: true })
+        v.on_click(.Search)
+        if s.searching {
+            s.input.sync_scroll(width, 1)
+            tui.text_input(mut v, "search", mut s.input, "name, command or PID", .{ foreground: skin.ink, placeholder_color: skin.soft, height: .Fixed(1) })
+        } else {
+            v.text_untrusted(s.input.text(), .{ width: .Fill, bold: true, foreground: skin.ink })
+            v.on_click(.Search)
+        }
+        skin_hint(mut v, skin, keys, "esc", "clear", .ClearSearch)
+    }
+}
+
+/// A button that is easy to hit with a thumb. On paper it is drawn with a pen, and otherwise filled.
+/// Only the one that does harm stands out.
+priv fn skin_button(mut v: tui.View<Msg>, skin: Skin, label: str, danger: bool, msg: Msg) {
+    let color = if danger { skin.danger } else if skin.look == .Chart { skin.ink } else if skin.look == .Blood { skin.soft } else { skin.selected }
+    if skin.look == .Chart || (skin.look == .Blood && !danger) {
+        v.col(tui.Box { width: .Fill, height: .Fixed(3), border: .Single, border_color: color }) { mut v =>
+            v.text(label, .{ width: .Fill, align: .Center, bold: true, foreground: color })
+        }
+    } else {
+        v.col(tui.Box { width: .Fill, height: .Fixed(3), background: color, padding: tui.Insets { top: 1 } }) { mut v =>
+            v.text(label, .{ width: .Fill, align: .Center, bold: true, foreground: if danger && skin.look == .Thermal { skin.ground } else { skin.selected_ink } })
+        }
+    }
+    v.on_click(msg)
+}
+
+/// The same details as in the classic look: what the app uses, its processes, and how to stop one.
+priv fn skin_detail(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, key: str) {
+    let members = s.members()
+    let open = s.open_process()
+    let title = if open is .Some(i) { s.sampler.procs[i].name.clone() } else if members.len() > 0 { s.sampler.procs[members[0]].name.clone() } else if s.grouped { key.clone() } else { "PID $key" }
+    let roomy = area.rows >= ROOMY_ROWS
+    v.row(ONE_LINE) { mut v =>
+        v.text(" ← Back ", .{ foreground: skin.ground, background: skin.accent, bold: true })
+        v.text_untrusted(title, .{ bold: true, width: .Fill, foreground: skin.ink })
+    }
+    v.on_click(.Back)
+    if roomy { blank(mut v) }
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if open is .Some(i) {
+            skin_totals(s, mut v, skin, area, [i].to_vec())
+            skin_process(mut s, mut v, skin, area, i)
+        } else if members.len() == 0 || s.detail_pid > 0 {
+            v.text(if s.stop is .Sent { .. } { "Stopped." } else { "No longer running." }, .{ foreground: skin.ink })
+        } else {
+            let used = 1 + (if roomy { 4 } else { 0 }) + skin_totals(s, mut v, skin, area, members)
+            skin_processes(mut s, mut v, skin, area, members, area.rows.to_u64().saturating_sub(used))
+        }
+    }
+    if open is .Some(i) { skin_stop(s, mut v, skin, area, i, roomy) } else if roomy { skin_button(mut v, skin, "← Back to list", false, .Back) }
+}
+
+priv fn skin_totals(s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, members: Vec<u64>) -> u64 {
+    let cpu: u64 = 0
+    for i in members { cpu += s.sampler.procs[i].cpu }
+    let mem_kb = s.memory_of(members)
+    let cores = std.num.max(s.sampler.cores.len(), 1)
+    let mem_load = permille(mem_kb, s.sampler.memory.total_kb)
+    if area.rows < 12 {
+        v.row(ONE_LINE) { mut v =>
+            v.text("CPU", .{ foreground: skin.soft })
+            v.text(if s.sampler.ready { fmt_percent(cpu) } else { "..." }, .{ bold: true, foreground: skin.ink })
+            v.text("MEM", .{ foreground: skin.soft })
+            v.text(fmt_kb(mem_kb), .{ bold: true, foreground: skin.ink })
+            v.text(if members.len() == 1 { "1 process" } else { "${members.len()} processes" }, .{ foreground: skin.soft })
+        }
+        return 1
+    }
+    skin_meter(mut v, skin, area.cols, "CPU", cpu / cores, if s.sampler.ready { "${fmt_cores(cpu)} of $cores cores" } else { "..." }, if skin.look == .Chart && cpu >= APP_BUSY { skin.danger } else { skin.accent })
+    skin_meter(mut v, skin, area.cols, "MEM", mem_load, "${fmt_kb(mem_kb)} (${fmt_percent(mem_load)})", if skin.look == .Chart && mem_load >= APP_BIG { skin.danger } else { skin.accent })
+    2
+}
+
+priv fn skin_field(mut v: tui.View<Msg>, skin: Skin, label: str, value: str) {
+    v.row(ONE_LINE) { mut v =>
+        v.text(label, .{ foreground: skin.soft, width: .Fixed(8) })
+        v.text(value, .{ width: .Fill, foreground: skin.ink })
+    }
+}
+
+priv fn skin_process(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, i: u64) {
+    let age = s.sampler.procs[i].age
+    if area.rows < 12 {
+        v.text("PID ${s.sampler.procs[i].pid}, ${fmt_age(age)} old, ${state_name(s.sampler.procs[i].state)}", .{ foreground: skin.soft })
+    } else {
+        if area.rows >= ROOMY_ROWS { blank(mut v) }
+        skin_field(mut v, skin, "PID", "${s.sampler.procs[i].pid}")
+        skin_field(mut v, skin, "Started", "${if age < 60 { fmt_age(age) } else { fmt_uptime(age) }} ago")
+        skin_field(mut v, skin, "State", state_name(s.sampler.procs[i].state))
+        if s.sampler.procs[i].threads > 0 { skin_field(mut v, skin, "Threads", "${s.sampler.procs[i].threads}") }
+        if area.rows >= ROOMY_ROWS { blank(mut v) }
+        v.text("Command", .{ foreground: skin.soft })
+    }
+    let lines = s.sampler.procs[i].command.len() / std.num.max(area.cols.to_u64(), 1)
+    s.detail_top = std.num.min(s.detail_top, lines)
+    s.page = 3
+    v.scroll("command", tui.Scroll { width: .Fill, height: .Fill, offset_y: s.detail_top.to_u32(), scrollbar: false }) { mut v =>
+        v.text_untrusted(s.sampler.procs[i].command, .{ width: .Fill, wrap: true, foreground: skin.ink })
+    }
+}
+
+priv fn skin_processes(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, members: Vec<u64>, left: u64) {
+    let wide = area.cols >= 80
+    let spaced = area.rows >= ROOMY_ROWS
+    let lines = left.saturating_sub(if spaced { 2 } else { 1 })
+    let page = std.num.max(if wide { lines } else { lines / 2 }, 1)
+    let at_member = s.keep_member_in_view(members, page)
+    let shown_to = std.num.min(s.detail_top + page, members.len())
+    let intro = if s.query.is_empty() { "Choose a process to stop it." } else { "Matches \"${s.input.text().trim()}\". Choose one to stop." }
+    if spaced { v.text_untrusted(intro, .{ width: .Fill, height: .Fixed(1), foreground: skin.soft }) }
+    v.row(ONE_LINE) { mut v =>
+        skin_title(mut v, skin, "CPU", 7, .Cpu, s.sort == .Cpu)
+        skin_title(mut v, skin, "MEM", 7, .Mem, s.sort == .Mem)
+        v.text("PID", .{ foreground: skin.soft, width: .Fixed(PID_WIDTH) })
+        skin_title(mut v, skin, "AGE", AGE_WIDTH, .Age, s.sort == .Age)
+        v.text(if members.len() > page { "${s.detail_top + 1}-$shown_to of ${members.len()}" } else { "" }, .{ foreground: skin.soft })
+    }
+    for at in s.detail_top..shown_to {
+        let i = members[at]
+        let selected = at == at_member
+        let ink = if selected { skin.selected_ink } else { skin.ink }
+        let soft = if selected { skin.selected_soft } else { skin.soft }
+        let command = short_command(s.sampler.procs[i].command, s.sampler.procs[i].comm)
+        let cpu = s.sampler.procs[i].cpu
+        let mem = permille(s.sampler.procs[i].mem_kb, s.sampler.memory.total_kb)
+        let line = tui.Box { background: if selected { skin.selected } else { tui.Color {} }, ..ONE_LINE }
+        let msg = Msg.OpenProcess { pid: s.sampler.procs[i].pid }
+        v.row(line) { mut v =>
+            skin_figure(mut v, skin, if s.sampler.ready { fmt_percent(cpu) } else { "..." }, std.num.min(cpu, 1000), cpu >= APP_BUSY, selected, cpu < 5)
+            skin_figure(mut v, skin, fmt_kb(s.sampler.procs[i].mem_kb), std.num.min(mem * 7, 1000), mem >= APP_BIG, selected, mem < 3)
+            v.text("${s.sampler.procs[i].pid}", .{ width: .Fixed(PID_WIDTH), foreground: ink })
+            v.text(fmt_age(s.sampler.procs[i].age), .{ width: .Fixed(AGE_WIDTH), align: .End, foreground: ink })
+            if wide { v.text_untrusted(command, .{ width: .Fill, foreground: soft }) } else { v.text(state_name(s.sampler.procs[i].state), .{ width: .Fill, foreground: soft }) }
+        }
+        v.on_click(msg)
+        if !wide {
+            v.row(line) { mut v =>
+                v.text("", .{ width: .Fixed(1) })
+                v.text_untrusted(command, .{ width: .Fill, foreground: soft })
+            }
+            v.on_click(msg)
+        }
+    }
+}
+
+/// As in the classic look, the button that confirms is never where the one before it was.
+priv fn skin_stop(s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, i: u64, roomy: bool) {
+    let name = s.sampler.procs[i].name.clone()
+    let keys = area.cols >= NARROW
+    if s.stop is .Ask { force } {
+        v.text_untrusted(if force { "Force $name to stop? Unsaved work is lost." } else { "Stop $name?" }, .{ width: .Fill, bold: true, foreground: skin.ink })
+        if roomy {
+            v.row(tui.Box { width: .Fill, height: .Fixed(3), gap: 1 }) { mut v =>
+                skin_button(mut v, skin, "y: Stop it", true, .ConfirmStop)
+                skin_button(mut v, skin, "n: Cancel", false, .CancelStop)
+            }
+        } else {
+            v.row(ONE_LINE) { mut v =>
+                skin_hint(mut v, skin, keys, "n", "don't stop", .CancelStop)
+                skin_hint(mut v, skin, keys, "y", "stop it", .ConfirmStop)
+            }
+        }
+        return
+    }
+    let ignored = s.ignored_stop()
+    let status = s.stop_status(i)
+    if status.len() > 0 { v.text(status, .{ width: .Fill, bold: true, foreground: skin.ink }) }
+    if roomy {
+        v.row(tui.Box { width: .Fill, height: .Fixed(3), gap: 1 }) { mut v =>
+            skin_button(mut v, skin, "← Back", false, .Back)
+            skin_button(mut v, skin, if ignored { "x: Force stop" } else { "x: Stop" }, true, .AskStop)
+        }
+    } else {
+        v.row(ONE_LINE) { mut v => skin_hint(mut v, skin, keys, "x", if ignored { "force stop" } else { "stop" }, .AskStop) }
+    }
+}

@@ -6,6 +6,7 @@ pub enum Msg {
     SortBy { sort: Sort }
     ToggleGroup
     ToggleDashboard
+    NextLook
     Open { row: u64 }
     OpenProcess { pid: u64 }
     Search
@@ -50,6 +51,8 @@ pub struct State {
     pub page: u64 = 1
     /// Whether the user chose the small layout on a screen with room for the dashboard.
     pub compact: bool = false
+    /// Which design to draw.
+    pub look: Look = .Classic
     /// Whether the last frame had room for the dashboard.
     priv has_room: bool = false
 }
@@ -98,6 +101,17 @@ pub fn State.members(s: State) -> Vec<u64> {
     members
 }
 
+/// What these processes use together. As in `build_rows`, memory that they share counts once.
+pub fn State.memory_of(s: State, members: Vec<u64>) -> u64 {
+    let mem_kb: u64 = 0
+    let shared_kb: u64 = 0
+    for i in members {
+        mem_kb += s.sampler.procs[i].mem_kb.saturating_sub(s.sampler.procs[i].shared_kb)
+        shared_kb = std.num.max(shared_kb, s.sampler.procs[i].shared_kb)
+    }
+    mem_kb + shared_kb
+}
+
 /// The one process on screen: the one that the user chose, or the only one of its app.
 pub fn State.open_process(s: State) -> Option<u64> {
     if s.detail is .None { return .None }
@@ -125,6 +139,16 @@ priv fn State.member_at(s: State, members: Vec<u64>) -> u64 {
 
 /// Whether the process had time to stop and didn't.
 pub fn State.ignored_stop(s: State) -> bool { if s.stop is .Sent { samples } { samples >= 2 } else { false } }
+
+/// What to tell about the attempt to stop process `i`.
+pub fn State.stop_status(s: State, i: u64) -> str {
+    let ignored = s.ignored_stop()
+    match s.stop {
+        .Refused => "Not allowed: this process isn't yours.",
+        .Sent { .. } => if s.sampler.procs[i].state == "Z" { "Stopped, but its parent hasn't noticed." } else if ignored { "Still running." } else { "Stopping..." },
+        _ => "",
+    }
+}
 
 /// Rebuilds the list after a new sample.
 pub fn State.after_sample(mut s: State) {
@@ -166,6 +190,7 @@ pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
             s.refresh()
         }
         .ToggleDashboard => { s.compact = !s.compact }
+        .NextLook => { s.look = s.look.next() }
         .Open(row) => {
             if row < s.rows.len() {
                 s.select(row)
@@ -255,6 +280,7 @@ pub fn State.on_event(mut s: State, ev: terminal.Event) -> tui.Action {
     if code == 'c' { return s.update(.SortBy(.Cpu)) }
     if code == 'm' { return s.update(.SortBy(.Mem)) }
     if code == 'a' { return s.update(.SortBy(.Age)) }
+    if code == 't' { return s.update(.NextLook) }
     if code == 'd' && s.has_room { return s.update(.ToggleDashboard) }
     if in_detail {
         if code == 'x' { return s.update(.AskStop) }
@@ -305,7 +331,7 @@ priv fn meter(mut v: tui.View<Msg>, area: Area, ramp: Ramp, label: str, load: u6
 
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     s.has_room = fits_dashboard(v.cols, v.rows)
-    if s.shows_dashboard(v.cols, v.rows) { draw_dashboard(mut s, mut v) } else {
+    if s.look != .Classic { draw_look(mut s, mut v) } else if s.shows_dashboard(v.cols, v.rows) { draw_dashboard(mut s, mut v) } else {
         let area = Area { cols: v.cols, rows: v.rows }
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_main(mut s, mut v, area) }
     }
@@ -390,6 +416,25 @@ priv const LIST_KEYS: u16 = 39
 /// And this wide without its keys. A narrower screen has no room for the search button.
 priv const LIST_WORDS: u16 = 27
 
+/// Keeps the selection on screen in a list of `page` rows, and leaves no empty lines below a list that
+/// could fill them.
+pub fn State.keep_in_view(mut s: State, page: u64) {
+    s.page = page
+    if s.selected < s.top { s.top = s.selected }
+    if s.selected >= s.top + page { s.top = s.selected + 1 - page }
+    s.top = std.num.min(s.top, s.rows.len().saturating_sub(page))
+}
+
+/// The same for the processes of one app. Returns where the selected one is.
+pub fn State.keep_member_in_view(mut s: State, members: Vec<u64>, page: u64) -> u64 {
+    s.page = page
+    let selected = s.member_at(members)
+    if selected < s.detail_top { s.detail_top = selected }
+    if selected >= s.detail_top + page { s.detail_top = selected + 1 - page }
+    s.detail_top = std.num.min(s.detail_top, members.len().saturating_sub(page))
+    selected
+}
+
 priv fn draw_list(mut s: State, mut v: tui.View<Msg>, area: Area) {
     let theme = v.theme()
     let has_footer = area.rows >= 12
@@ -400,11 +445,7 @@ priv fn draw_list(mut s: State, mut v: tui.View<Msg>, area: Area) {
     let has_hints = has_footer && !s.searching
     let used = overview + 1 + (if has_hints { 1 } else { 0 }) + (if has_search { 1 } else { 0 }) + (if has_notice { 1 } else { 0 })
     let page = std.num.max(area.rows.to_u64().saturating_sub(used), 1)
-    s.page = page
-    // Keep the selection on screen, and don't leave empty lines below a list that could fill them.
-    if s.selected < s.top { s.top = s.selected }
-    if s.selected >= s.top + page { s.top = s.selected + 1 - page }
-    s.top = std.num.min(s.top, s.rows.len().saturating_sub(page))
+    s.keep_in_view(page)
 
     let by_age = s.sort == .Age
     let show_cpu = !by_age || area.cols >= THREE_FIGURES
@@ -562,11 +603,7 @@ priv fn draw_stop(s: State, mut v: tui.View<Msg>, area: Area, i: u64, roomy: boo
     }
     let ignored = s.ignored_stop()
     let label = if ignored { "x: Force stop" } else { "x: Stop" }
-    let status = match s.stop {
-        .Refused => "Not allowed: this process isn't yours.",
-        .Sent { .. } => if s.sampler.procs[i].state == "Z" { "Stopped, but its parent hasn't noticed." } else if ignored { "Still running." } else { "Stopping..." },
-        _ => "",
-    }
+    let status = s.stop_status(i)
     if status.len() > 0 { v.text(status, .{ width: .Fill, bold: true }) }
     if roomy {
         v.row(tui.Box { width: .Fill, height: .Fixed(3), max_width: area.max_width, gap: 1 }) { mut v =>
@@ -591,14 +628,7 @@ priv fn blank(mut v: tui.View<Msg>) { v.text("", .{ height: .Fixed(1) }) }
 priv fn draw_totals(s: State, mut v: tui.View<Msg>, area: Area, members: Vec<u64>) -> u64 {
     let cpu: u64 = 0
     for i in members { cpu += s.sampler.procs[i].cpu }
-    // As in `build_rows`, memory that the processes share counts once.
-    let mem_kb: u64 = 0
-    let shared_kb: u64 = 0
-    for i in members {
-        mem_kb += s.sampler.procs[i].mem_kb.saturating_sub(s.sampler.procs[i].shared_kb)
-        shared_kb = std.num.max(shared_kb, s.sampler.procs[i].shared_kb)
-    }
-    mem_kb += shared_kb
+    let mem_kb = s.memory_of(members)
     let cores = std.num.max(s.sampler.cores.len(), 1)
     let count = if members.len() == 1 { "1 process" } else { "${members.len()} processes" }
     if area.rows < 12 {
@@ -656,12 +686,7 @@ priv fn draw_processes(mut s: State, mut v: tui.View<Msg>, area: Area, members: 
     let spaced = area.rows >= ROOMY_ROWS
     let lines = left.saturating_sub(if spaced { 2 } else { 1 })
     let page = std.num.max(if wide { lines } else { lines / 2 }, 1)
-    s.page = page
-    // Keep the selection on screen, as in the list.
-    let selected = s.member_at(members)
-    if selected < s.detail_top { s.detail_top = selected }
-    if selected >= s.detail_top + page { s.detail_top = selected + 1 - page }
-    s.detail_top = std.num.min(s.detail_top, members.len().saturating_sub(page))
+    let selected = s.keep_member_in_view(members, page)
     let shown_to = std.num.min(s.detail_top + page, members.len())
     // After a search, the other processes of the app are not here.
     let intro = if s.query.is_empty() { "Choose a process to stop it." } else { "Matches \"${s.input.text().trim()}\". Choose one to stop." }

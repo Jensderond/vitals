@@ -1,0 +1,157 @@
+namespace vitals
+
+priv const NEW_LOOKS: [Look; 3] = [.Chart, .Blood, .Thermal]
+
+priv fn look_state(look: Look, cores: u64, disks: u64) -> State {
+    let s = big_state(cores, disks)
+    s.look = look
+    s.sampler.mem_history = s.sampler.cpu_history.clone()
+    s.sampler.core_history = [s.sampler.cpu_history.clone() for _ in 0..cores]
+    s
+}
+
+test "every look has the same figures at every big size" {
+    for look in NEW_LOOKS {
+        for (cols, rows) in [(100u16, 24u16), (101, 25), (124, 32), (140, 45), (400, 120)] {
+            for cores in [1u64, 6, 64, 256] {
+                for disks in [0u64, 1, 30] {
+                    let s = look_state(look, cores, disks)
+                    let app = tui.TestApp.new<Msg>(cols, rows)
+                    app.draw { mut v => draw(mut s, mut v) }
+                    for part in ["devbox", "2.10 1.90 1.70", "CPU", "MEM", "NET", "↓", "↑", "node", "198%", "1.4G", "AGE"] { assert app.contains(part) }
+                    assert app.contains("DISKS") == (disks > 0)
+                    assert app.row(rows.to_u64() - 1).contains("d compact") && app.row(rows.to_u64() - 1).contains("q quit")
+                    s.update(.Open(1))
+                    app.draw { mut v => draw(mut s, mut v) }
+                    assert app.contains("devbox") && app.contains("← Back") && app.contains("postgres") && app.contains("244M")
+                }
+            }
+        }
+    }
+}
+
+test "every look fits on every phone" {
+    for look in NEW_LOOKS {
+        for cols in [24u16, 30, 36, 40, 45, 60, 100] {
+            for rows in [5u16, 8, 11, 12, 15, 16, 20, 40] {
+                let s = look_state(look, 6, 2)
+                s.compact = true
+                let app = tui.TestApp.new<Msg>(cols, rows)
+                app.draw { mut v => draw(mut s, mut v) }
+                for part in ["node", "198%", "1.4G", "CPU", "MEM"] { assert app.contains(part) }
+                assert app.contains("45%") || app.contains(big_figures("45%", false)[0].trim())
+                // The overview and the list fill the screen exactly.
+                assert app.row(rows.to_u64() - 1).trim().len() > 0
+                if rows >= 12 { assert app.row(rows.to_u64() - 1).contains("quit") }
+                s.update(.Open(1))
+                app.draw { mut v => draw(mut s, mut v) }
+                assert app.row(0).contains("Back") && app.row(0).contains("postgres") && app.contains("244M")
+                s.update(.Back)
+                s.update(.Search)
+                app.draw { mut v => draw(mut s, mut v) }
+                assert app.row(rows.to_u64() - 1).contains("clear")
+            }
+        }
+    }
+}
+
+test "tapping the same spot twice never confirms a stop in any look" {
+    for look in NEW_LOOKS {
+        let asked: u64 = 0
+        for (cols, rows) in [(24u16, 8u16), (40, 11), (40, 17), (44, 22), (100, 24), (140, 45)] {
+            let app = tui.TestApp.new<Msg>(cols, rows)
+            for ignored in [false, true] {
+                for y in rows - 4..rows {
+                    for x in 0..cols {
+                        let s = sample_state()
+                        s.look = look
+                        s.update(.Open(0))
+                        if ignored {
+                            s.update(.AskStop)
+                            s.stop = .Sent { samples: 2 }
+                        }
+                        app.draw { mut v => draw(mut s, mut v) }
+                        if app.click(x, y) is .Some(i) { s.update(app.rt.view.msgs[i]) }
+                        if !(s.stop is .Ask { .. }) { continue }
+                        asked += 1
+                        app.draw { mut v => draw(mut s, mut v) }
+                        if app.click(x, y) is .Some(i) { s.update(app.rt.view.msgs[i]) }
+                        assert !(s.stop is .Confirmed { .. })
+                    }
+                }
+            }
+        }
+        assert asked > 100
+    }
+}
+
+test "names and commands can't control the terminal in any look" {
+    for look in NEW_LOOKS {
+        for compact in [false, true] {
+            let s = look_state(look, 6, 1)
+            s.compact = compact
+            s.sampler.procs[2].name = "node\u{1b}[2Jevil"
+            s.sampler.procs[2].command = "node \u{1b}[2Jevil"
+            s.sampler.disks[0].mount = "/\u{1b}[2Jevil"
+            s.sampler.host = "\u{1b}[2Jevil"
+            s.refresh()
+            let app = tui.TestApp.new<Msg>(160, 40)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert !app.ansi_str().contains("[2Jevil")
+            s.update(.Open(0))
+            app.draw { mut v => draw(mut s, mut v) }
+            assert !app.ansi_str().contains("[2Jevil")
+        }
+    }
+}
+
+test "every look works without colors and before the first figures" {
+    for look in NEW_LOOKS {
+        let s = look_state(look, 6, 2)
+        let mono = tui.TestApp.new_mono<Msg>(140, 45)
+        mono.draw { mut v => draw(mut s, mut v) }
+        assert mono.contains("node") && mono.contains("198%")
+        let fresh = sample_state()
+        fresh.look = look
+        fresh.sampler.ready = false
+        let app = tui.TestApp.new<Msg>(140, 45)
+        app.draw { mut v => draw(mut fresh, mut v) }
+        assert app.contains("...") && app.contains("node")
+    }
+}
+
+test "t goes through all looks and back" {
+    let s = sample_state()
+    for look in [Look.Chart, .Blood, .Thermal, .Classic] {
+        press(mut s, 't')
+        assert s.look == look
+    }
+    assert Look.parse("blood") is .Some(.Blood) && Look.parse("nope") is .None
+}
+
+test "every core has a drip, and a busy one is longer" {
+    for cores in [1u64, 8, 40, 256] {
+        let app = tui.TestApp.new<Msg>(120, 3)
+        app.draw { mut v => v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_drips(mut v, Look.Blood.skin(), [if i == 0 { 930 } else { 40 } for i in 0..cores], 120, 2) } }
+        assert app.row(0).starts_with("▄▄▄") && app.contains("C0 93%") == (cores <= 13)
+        // Only the busy core reaches the second line.
+        assert app.row(2).trim().len() == "▂".len()
+    }
+}
+
+test "a trace is one line without gaps" {
+    let cells = trace([0, 100, 100, 0], 100, 2, 1)
+    // Up at the second value, and down again at the fourth.
+    assert cells[0][0] == 0x40 | 0x20 | 0x10 | 0x08 && cells[0][1] == 0x01 | 0x80 | 0x20 | 0x10
+    assert trace([], 100, 2, 1) == [[0u32, 0]] && trace([1], 0, 0, 0).len() == 0
+}
+
+test "big figures are as wide as each other" {
+    for double in [false, true] {
+        for line in big_figures("1234567890%", double) {
+            let cells: u64 = 0
+            for _ in line.chars() { cells += 1 }
+            assert cells == 11 * (if double { 8 } else { 4 })
+        }
+    }
+}

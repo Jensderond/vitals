@@ -1,0 +1,237 @@
+/// `Chart` and `Blood`: a bedside monitor with an ECG. The traces run over one sheet, with big figures next to them.
+namespace vitals
+
+/// The squares of the paper, in characters.
+priv const SQUARE_COLS: u64 = 8
+priv const SQUARE_ROWS: u64 = 4
+
+/// One line on the paper.
+priv struct Trace {
+    history: Vec<u64>
+    max: u64
+    ink: tui.Color
+}
+
+/// The dots of a line through `values` in one character, for each character of each line of text.
+pub fn trace(values: Vec<u64>, max: u64, width: u64, height: u64) -> Vec<Vec<u32>> {
+    // From the bottom up, as in `graph`.
+    let left: [u32; 4] = [0x40, 0x04, 0x02, 0x01]
+    let right: [u32; 4] = [0x80, 0x20, 0x10, 0x08]
+    let cells: Vec<Vec<u32>> = [[0u32 for _ in 0..width] for _ in 0..height]
+    if width == 0 || height == 0 { return cells }
+    let columns = width * 2
+    let first = columns.saturating_sub(values.len())
+    let before: u64 = 0
+    for at in first..columns {
+        let level = std.num.min(graph_value(values, at, columns), max) * (height * 4 - 1) / std.num.max(max, 1)
+        if at == first { before = level }
+        // The line goes up and down without gaps.
+        let from = if level > before { before + 1 } else { level }
+        let to = if level < before { before - 1 } else { level }
+        for dot in from..to + 1 { cells[height - 1 - dot / 4][at / 2] |= if at % 2 == 0 { left[dot % 4] } else { right[dot % 4] } }
+        before = level
+    }
+    cells
+}
+
+/// Draws the traces on the paper, the first one on top. `top` is how far down the sheet this part
+/// is, so that the squares go on from one part to the next.
+priv fn draw_paper(mut v: tui.View<Msg>, skin: Skin, label: str, traces: Vec<Trace>, width: u64, height: u64, top: u64) {
+    let cells = [trace(t.history, t.max, width, height) for t in traces]
+    // How far down each character the first line is, in dots.
+    let surface = [surface_at(cells[0], x, height) for x in 0..width]
+    for y in 0..height {
+        v.rich(strip(width)) { mut v =>
+            let b = Brush {}
+            for x in 0..width {
+                // In `Blood` it is wet below the first line.
+                let ground = if skin.look == .Blood && y * 4 + 3 > surface[x] { skin.panel } else { tui.Color {} }
+                if y == 0 && x < label.len() { b.add(mut v, label.byte(x).to_u32(), skin.ink, ground, true); continue }
+                let dots: u32 = 0
+                let ink = skin.track
+                for i in 0..cells.len() {
+                    if cells[i][y][x] != 0 {
+                        if dots == 0 { ink = if i == 0 { trace_ink(skin, x, width) } else { traces[i].ink } }
+                        dots |= cells[i][y][x]
+                    }
+                }
+                let down = x % SQUARE_COLS == SQUARE_COLS - 1
+                let across = (top + y) % SQUARE_ROWS == SQUARE_ROWS - 1
+                b.add(mut v, if dots != 0 { 0x2800 + dots } else if down && across { 0x253c } else if down { 0x2502 } else if across { 0x2500 } else { ' ' }, ink, ground)
+            }
+            b.finish(mut v)
+        }
+    }
+}
+
+/// The first line of text from the top in which the line shows, counted in dots.
+priv fn surface_at(cells: Vec<Vec<u32>>, x: u64, height: u64) -> u64 {
+    for y in 0..height { if cells[y][x] != 0 { return y * 4 + 4 } }
+    height * 4
+}
+
+/// The color of the first line. In `Blood` it dries up: bright where it is new and dark where it is old.
+priv fn trace_ink(skin: Skin, x: u64, width: u64) -> tui.Color {
+    if skin.look != .Blood { return skin.ink }
+    // In steps, so that a line doesn't need a color for each character.
+    let part = (x * 12 / width) * 255 / 11
+    tui.Color.hex(0x7d1a22).tint(skin.accent, part.to_u8())
+}
+
+priv fn alarm(skin: Skin, level: u64, from: u64) -> tui.Color { if skin.look == .Blood { skin.accent } else if level >= from { skin.danger } else { skin.ink } }
+
+priv const FIGURES: u16 = 24
+
+priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
+    let m = s.sampler.memory
+    let total = std.num.clamp(area.rows * 2 / 5, 10, 19).to_u64()
+    let net_rows = std.num.max(total / 4, 3)
+    let mem_rows = std.num.max(total / 4, 2)
+    let cpu_rows = total - net_rows - mem_rows
+    let width = area.cols.to_u64() - FIGURES.to_u64() - 2
+    let spaced = area.rows >= 32
+    let is_blood = skin.look == .Blood
+    // The details need the room for their buttons.
+    let drips: u64 = if spaced && is_blood && s.detail is .None { 2 } else { 0 }
+    let disk_rows: u64 = if s.sampler.disks.len() > 0 { 1 } else { 0 }
+    skin_header(s, mut v, skin, true)
+    if spaced { blank(mut v) }
+    let mem_load = permille(m.used_kb(), m.total_kb)
+    let peak = std.num.max(peak_of(s.sampler.down_history, width * 2, QUIET_TRAFFIC), peak_of(s.sampler.up_history, width * 2, QUIET_TRAFFIC))
+    v.row(lead(cpu_rows)) { mut v =>
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "CPU", [Trace { history: s.sampler.cpu_history.clone(), max: 1000, ink: skin.ink }], width, cpu_rows, 0) }
+        v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
+            let double = cpu_rows >= 7
+            draw_figures(mut v, s.cpu_text(), double, alarm(skin, s.sampler.cpu, MACHINE_BUSY))
+            if double { blank(mut v) }
+            v.row(ONE_LINE) { mut v =>
+                // The drips already show each core.
+                let in_words = spaced && is_blood
+                if !in_words { v.text(core_blocks(s.sampler.cores, 12), .{ foreground: alarm(skin, 0, 1) }) }
+                v.text(if in_words { "${fmt_cores(s.sampler.cpu * s.sampler.cores.len())} of ${s.sampler.cores.len()} cores busy" } else { "${s.sampler.cores.len()} cores" }, .{ foreground: skin.soft })
+            }
+        }
+    }
+    v.row(lead(mem_rows)) { mut v =>
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "MEM", [Trace { history: s.sampler.mem_history.clone(), max: 1000, ink: skin.ink }], width, mem_rows, cpu_rows) }
+        v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
+            let ink = alarm(skin, mem_load, MACHINE_BUSY)
+            let swap = if m.swap_used_kb() > 0 { "swap ${fmt_kb(m.swap_used_kb())}" } else { "" }
+            if mem_rows >= 4 {
+                v.row(tui.Box { width: .Fill, height: .Fixed(3) }) { mut v =>
+                    v.col(tui.Box { width: .Fixed(if mem_load >= 995 { 16 } else { 13 }), height: .Fill }) { mut v => draw_figures(mut v, fmt_percent(mem_load), false, ink) }
+                    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+                        v.text(fmt_kb(m.used_kb()), .{ bold: true, foreground: skin.ink })
+                        v.text("of ${fmt_kb(m.total_kb)}", .{ foreground: skin.soft })
+                        v.text(swap, .{ foreground: skin.soft })
+                    }
+                }
+            } else {
+                v.text(fmt_percent(mem_load), .{ bold: true, foreground: ink })
+                v.text("${s.mem_text()}  $swap", .{ foreground: skin.soft })
+            }
+        }
+    }
+    v.row(lead(net_rows)) { mut v =>
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "NET", [Trace { history: s.sampler.down_history.clone(), max: peak, ink: skin.ink }, Trace { history: s.sampler.up_history.clone(), max: peak, ink: skin.second }], width, net_rows, cpu_rows + mem_rows) }
+        v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
+            v.text("↓ ${latest_rate(s.sampler.down_history)}", .{ bold: true, foreground: skin.ink })
+            v.text("↑ ${latest_rate(s.sampler.up_history)}", .{ bold: true, foreground: skin.second })
+            if net_rows >= 4 { v.text("${fmt_kb(s.sampler.traffic.received / 1024)} in, ${fmt_kb(s.sampler.traffic.sent / 1024)} out", .{ foreground: skin.soft }) }
+        }
+    }
+    if spaced { blank(mut v) }
+    if disk_rows > 0 { draw_disk_line(s, mut v, skin, area.cols.to_u64()) }
+    if spaced && is_blood { draw_drips(mut v, skin, s.sampler.cores, area.cols.to_u64(), drips) } else if spaced { v.text(repeat("━", area.cols.to_u64()), .{ foreground: skin.ink, height: .Fixed(1) }) }
+    let used = 1 + disk_rows + total + (if spaced { 3 } else { 0 }) + drips
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        skin_main(mut s, mut v, skin, Area { cols: area.cols, rows: area.rows - used.to_u16(), max_width: area.cols })
+    }
+}
+
+/// The line of a trace, with its figures at the right.
+priv fn lead(height: u64) -> tui.Box { tui.Box { width: .Fill, height: .Fixed(height.to_u16()), gap: 2 } }
+
+/// The line above the list in `Blood`. Every core hangs from it as a drip, which is longer when the core
+/// works harder, with its figure next to it when there is room.
+priv fn draw_drips(mut v: tui.View<Msg>, skin: Skin, cores: Vec<u64>, width: u64, height: u64) {
+    v.text(repeat("▄", width), .{ foreground: skin.danger, height: .Fixed(1) })
+    let count = std.num.clamp(cores.len(), 1, width / 2)
+    // With more cores than places, each drip is the busiest of a few.
+    let per = (cores.len() + count - 1) / count
+    let step = width / count
+    for y in 0..height {
+        v.rich(strip(width)) { mut v =>
+            let b = Brush {}
+            for i in 0..count {
+                let peak: u64 = 0
+                for core in i * per..std.num.min((i + 1) * per, cores.len()) { peak = std.num.max(peak, cores[core]) }
+                let eighths = std.num.max(std.num.min(peak, 1000) * height * 8 / 1000, 1)
+                let filled = std.num.min(eighths.saturating_sub(y * 8), 8)
+                let red = tui.Color.tint(skin.danger, skin.accent, (y * 255 / height).to_u8())
+                // Blocks grow from the bottom up, so the empty part of the character is what is drawn.
+                b.add(mut v, if filled == 0 || filled == 8 { ' ' } else { 0x2588 - filled.to_u32() }, skin.ground, if filled == 0 { tui.Color {} } else { red })
+                let label = if y == 0 && per == 1 && step >= 9 { " C$i ${fmt_percent(peak)}" } else { "" }
+                for x in 1..step { b.add(mut v, if x <= label.len() { label.byte(x - 1).to_u32() } else { ' ' }, skin.soft, tui.Color {}) }
+            }
+            b.finish(mut v)
+        }
+    }
+}
+
+priv fn repeat(text: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(text) }
+    out
+}
+
+/// All disks in one line: `DISKS  / 62% of 93.5G   /srv/data 85% of 915G`.
+priv fn draw_disk_line(s: State, mut v: tui.View<Msg>, skin: Skin, cols: u64) {
+    v.row(tui.Box { clip: true, ..ONE_LINE }) { mut v =>
+        v.text("DISKS ", .{ bold: true, foreground: skin.ink })
+        let left = cols.saturating_sub(20)
+        for i in 0..s.sampler.disks.len() {
+            let load = std.num.min(permille(s.sampler.disks[i].used_kb, s.sampler.disks[i].total_kb), 1000)
+            let size = "of ${fmt_kb(s.sampler.disks[i].total_kb)}  "
+            let width = s.sampler.disks[i].mount.len() + size.len() + 7
+            if width > left { v.text("${s.sampler.disks.len() - i} more", .{ foreground: skin.soft }); break }
+            left -= width
+            v.text_untrusted(s.sampler.disks[i].mount, .{ foreground: skin.ink })
+            v.text(fmt_percent(load), .{ bold: true, background: if skin.look == .Blood && load >= DISK_FULL { skin.danger } else { tui.Color {} }, foreground: if skin.look == .Blood { skin.ink } else { alarm(skin, load, DISK_FULL) } })
+            v.text(size, .{ foreground: skin.soft })
+        }
+    }
+}
+
+/// The top of a phone. Returns how many lines it took.
+priv fn draw_chart_top(s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) -> u64 {
+    let m = s.sampler.memory
+    let mem_load = permille(m.used_kb(), m.total_kb)
+    let used: u64 = 1
+    if area.rows >= 16 { skin_header(s, mut v, skin, false); used += 1 }
+    if area.rows >= 20 && area.cols >= 36 {
+        let figures: u64 = 16
+        let width = area.cols.to_u64() - figures - 1
+        v.row(tui.Box { width: .Fill, height: .Fixed(4), gap: 1 }) { mut v =>
+            v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "CPU", [Trace { history: s.sampler.cpu_history.clone(), max: 1000, ink: skin.ink }], width, 4, 1) }
+            v.col(tui.Box { width: .Fixed(figures.to_u16()), height: .Fill }) { mut v =>
+                draw_figures(mut v, s.cpu_text(), false, alarm(skin, s.sampler.cpu, MACHINE_BUSY))
+                v.row(ONE_LINE) { mut v =>
+                    v.text(core_blocks(s.sampler.cores, 8), .{ foreground: alarm(skin, 0, 1) })
+                    v.text("cores", .{ foreground: skin.soft })
+                }
+            }
+        }
+        used += 4
+    } else {
+        skin_meter(mut v, skin, area.cols, "CPU", s.sampler.cpu, s.cpu_text(), alarm(skin, s.sampler.cpu, MACHINE_BUSY))
+        used += 1
+    }
+    skin_meter(mut v, skin, area.cols, "MEM", mem_load, s.mem_text(), alarm(skin, mem_load, MACHINE_BUSY))
+    if area.rows >= 20 && m.swap_used_kb() > 0 {
+        let swap = permille(m.swap_used_kb(), m.swap_total_kb)
+        skin_meter(mut v, skin, area.cols, "SWP", swap, "${fmt_kb(m.swap_used_kb())}/${fmt_kb(m.swap_total_kb)}", alarm(skin, swap, MACHINE_BUSY))
+        used += 1
+    }
+    used
+}

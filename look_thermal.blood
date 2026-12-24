@@ -1,0 +1,160 @@
+/// `Thermal`: a heat camera. The list is at the left, and at the right every core glows over time.
+namespace vitals
+
+/// How many cores share a line of the heat map, or how many lines a core has.
+priv fn core_lines(cores: u64, lines: u64) -> u64 {
+    if cores == 0 { 0 } else if cores <= lines { cores * std.num.min(lines / cores, 3) } else { lines }
+}
+
+/// Every core as a band that gets hotter when the core works harder, with the newest sample at the right.
+///
+/// When there are more cores than lines, each half of a line has a core, or the busiest of a few.
+pub fn draw_heatmap(mut v: tui.View<Msg>, skin: Skin, history: Vec<Vec<u64>>, width: u64, lines: u64) {
+    let cores = history.len()
+    if cores == 0 || lines == 0 { return }
+    let halves = cores > lines
+    let bands = if halves { lines * 2 } else { cores }
+    let per = (cores + bands - 1) / bands
+    let high = if halves { 1 } else { lines / cores }
+    for y in 0..lines {
+        v.rich(strip(width)) { mut v =>
+            let b = Brush {}
+            for x in 0..width {
+                if halves { b.add(mut v, 0x2580, band_heat(skin, history, y * 2, per, x, width), band_heat(skin, history, y * 2 + 1, per, x, width)) } else {
+                    // Two samples in each character.
+                    b.add(mut v, 0x258c, band_heat(skin, history, y / high, 1, x * 2, width * 2), band_heat(skin, history, y / high, 1, x * 2 + 1, width * 2))
+                }
+            }
+            b.finish(mut v)
+        }
+    }
+}
+
+/// The color of the busiest core of a band at one moment.
+priv fn band_heat(skin: Skin, history: Vec<Vec<u64>>, band: u64, per: u64, at: u64, columns: u64) -> tui.Color {
+    let peak: u64 = 0
+    let has_value = false
+    for core in band * per..std.num.min((band + 1) * per, history.len()) {
+        if at + history[core].len() >= columns {
+            has_value = true
+            peak = std.num.max(peak, graph_value(history[core], at, columns))
+        }
+    }
+    if has_value { heat(peak) } else { skin.panel }
+}
+
+/// All memory as rows of small tiles: hot ones are in use, dim ones are a cache, and the rest is free.
+priv fn draw_squares(s: State, mut v: tui.View<Msg>, skin: Skin, width: u64, lines: u64) {
+    let m = s.sampler.memory
+    let across = (width + 1) / 3
+    let count = across * lines
+    let used = permille(m.used_kb(), m.total_kb) * count / 1000
+    let cached = used + permille(m.cached_kb, m.total_kb) * count / 1000
+    for y in 0..lines {
+        v.rich(strip(width)) { mut v =>
+            let b = Brush {}
+            for x in 0..across {
+                // They fill up column by column, like the bars.
+                let at = x * lines + y
+                let ink = if at < used { heat(250 + at * 750 / count) } else if at < cached { tui.Color.hex(0x5b4a75) } else { skin.track }
+                for _ in 0..2 { b.add(mut v, 0x2586, ink, tui.Color {}) }
+                if x + 1 < across { b.add(mut v, ' ', ink, tui.Color {}) }
+            }
+            b.finish(mut v)
+        }
+    }
+}
+
+/// The box of a part of the screen, on a background of its own and with room for a title.
+priv fn card(skin: Skin, lines: u64) -> tui.Box {
+    tui.Box { width: .Fill, height: .Fixed((lines + 1).to_u16()), background: skin.panel, padding: tui.Insets { left: 1, right: 1 }, clip: true }
+}
+
+priv fn card_title(mut v: tui.View<Msg>, skin: Skin, title: str, value: str) {
+    v.row(ONE_LINE) { mut v =>
+        v.text(title, .{ bold: true, width: .Fill, foreground: skin.soft })
+        v.text(value, .{ bold: true, foreground: skin.ink })
+    }
+}
+
+priv fn draw_thermal(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
+    let side = std.num.clamp(area.cols * 2 / 5, 42, 72)
+    let cols = area.cols - side - 2
+    let width = side - 2
+    let spaced = area.rows >= 32
+    v.row(tui.Box { width: .Fill, height: .Fill, gap: 2 }) { mut v =>
+        v.col(tui.Box { width: .Fixed(cols), height: .Fill, clip: true }) { mut v =>
+            skin_header(s, mut v, skin, true)
+            if spaced { blank(mut v) }
+            skin_main(mut s, mut v, skin, Area { cols, rows: area.rows - (if spaced { 2 } else { 1 }), max_width: cols })
+        }
+        v.col(tui.Box { width: .Fixed(side), height: .Fill, clip: true }) { mut v => draw_thermal_side(s, mut v, skin, width, area.rows.to_u64()) }
+    }
+}
+
+priv fn draw_thermal_side(s: State, mut v: tui.View<Msg>, skin: Skin, width: u16, rows: u64) {
+    let m = s.sampler.memory
+    let cores = s.sampler.cores.len()
+    let disks = std.num.min(s.sampler.disks.len(), if rows >= 32 { 6 } else { 3 })
+    let squares: u64 = if rows >= 32 { 3 } else { 1 }
+    // Each card has a title and a line below it, except the last one.
+    let cards: u64 = if disks > 0 { 4 } else { 3 }
+    let left = rows - (cards * 2 - 1) - squares - 1 - disks
+    // The network needs at least a line in each direction, and gets what the cores leave.
+    let map_lines = core_lines(cores, std.num.max(left * 2 / 3, 1))
+    let net_lines = left - map_lines
+    v.col(card(skin, map_lines)) { mut v =>
+        card_title(mut v, skin, "CPU  ${cores} cores", s.cpu_text())
+        v.row(tui.Box { width: .Fill, height: .Fill, gap: 1 }) { mut v =>
+            let named = cores > 0 && cores <= map_lines
+            let map_width = width.to_u64() - (if named { 9 } else { 0 })
+            if named { v.col(tui.Box { width: .Fixed(3), height: .Fill }) { mut v => for i in 0..map_lines { v.text(if i % (map_lines / cores) == 0 { "C${i / (map_lines / cores)}" } else { "" }, .{ height: .Fixed(1), foreground: skin.soft }) } } }
+            v.col(tui.Box { width: .Fixed(map_width.to_u16()), height: .Fill }) { mut v => draw_heatmap(mut v, skin, s.sampler.core_history, map_width, map_lines) }
+            if named { v.col(tui.Box { width: .Fixed(4), height: .Fill }) { mut v => for i in 0..map_lines { v.text(if i % (map_lines / cores) == 0 { fmt_percent(s.sampler.cores[i / (map_lines / cores)]) } else { "" }, .{ height: .Fixed(1), width: .Fill, align: .End, foreground: skin.ink }) } } }
+        }
+    }
+    blank(mut v)
+    v.col(card(skin, squares + 1)) { mut v =>
+        card_title(mut v, skin, "MEMORY", s.mem_text())
+        draw_squares(s, mut v, skin, width.to_u64(), squares)
+        v.rich { mut v =>
+            v.span("■ ", .{ foreground: heat(600) })
+            v.span("used ${fmt_kb(m.used_kb())}   ", .{ foreground: skin.soft })
+            v.span("■ ", .{ foreground: tui.Color.hex(0x5b4a75) })
+            v.span("cached ${fmt_kb(m.cached_kb)}", .{ foreground: skin.soft })
+            if m.swap_total_kb > 0 { v.span("   swap ${fmt_kb(m.swap_used_kb())}", .{ foreground: skin.soft }) }
+        }
+    }
+    blank(mut v)
+    if disks > 0 {
+        v.col(card(skin, disks)) { mut v =>
+            card_title(mut v, skin, "DISKS", if disks < s.sampler.disks.len() { "${s.sampler.disks.len() - disks} more" } else { "" })
+            for i in 0..disks { skin_disk(mut v, skin, s.sampler.disks[i], width, skin.accent) }
+        }
+        blank(mut v)
+    }
+    v.col(card(skin, net_lines)) { mut v =>
+        card_title(mut v, skin, "NETWORK", "")
+        skin_traffic(mut v, skin, "↓", "received", s.sampler.down_history, s.sampler.traffic.received, width, (net_lines + 1) / 2, skin.accent)
+        skin_traffic(mut v, skin, "↑", "sent", s.sampler.up_history, s.sampler.traffic.sent, width, net_lines / 2, skin.accent)
+    }
+}
+
+/// The top of a phone. Returns how many lines it took.
+priv fn draw_thermal_top(s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) -> u64 {
+    let m = s.sampler.memory
+    let used: u64 = 2
+    if area.rows >= 16 { skin_header(s, mut v, skin, false); used += 1 }
+    if area.rows >= 20 {
+        let lines = std.num.min(core_lines(s.sampler.cores.len(), 4), 4)
+        v.row(ONE_LINE) { mut v =>
+            v.text("CPU", .{ bold: true, foreground: skin.ink })
+            v.text("${s.sampler.cores.len()} cores", .{ width: .Fill, foreground: skin.soft })
+            v.text(s.cpu_text(), .{ bold: true, foreground: skin.ink })
+        }
+        draw_heatmap(mut v, skin, s.sampler.core_history, area.cols.to_u64(), lines)
+        used += lines
+    } else { skin_meter(mut v, skin, area.cols, "CPU", s.sampler.cpu, s.cpu_text(), skin.accent) }
+    skin_meter(mut v, skin, area.cols, "MEM", permille(m.used_kb(), m.total_kb), s.mem_text(), skin.accent)
+    used
+}

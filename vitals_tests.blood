@@ -312,3 +312,101 @@ test "proc files tell the user and whether it is a service" {
     assert is_service("0::/system.slice/nginx.service") && is_service("0::/user.slice/user-0.slice/user@0.service/init.scope")
     assert !is_service("0::/user.slice/user-0.slice/session-3.scope") && !is_service("0::/")
 }
+
+priv fn type_text(mut s: State, text: str) { for c in text.chars() { press(mut s, c) } }
+
+test "a search finds names, commands and PIDs while typing" {
+    let s = sample_state()
+    s.sampler.procs[1].command = "/usr/bin/postgres --Replica of quota"
+    press(mut s, terminal.KEY_DOWN)
+    // Keys that do something in the list are text here, and capitals and a last space don't matter.
+    press(mut s, '/')
+    type_text(mut s, "Quota ")
+    assert s.sort == .Cpu && s.grouped
+    assert s.rows.len() == 1 && s.rows[0].name == "postgres" && s.rows[0].count == 1 && s.selected == 0
+    // The details agree with the list, so the one match is ready to stop.
+    press(mut s, terminal.KEY_ENTER)
+    assert !s.searching && s.open_process() == .Some(1)
+    press(mut s, 'x')
+    assert s.stop == .Ask { force: false } && s.detail_pid == 11
+    press(mut s, 'n')
+    press(mut s, 'q')
+    assert s.detail is .None && s.rows.len() == 1
+    // The keys of the list work again, and the search stays until Esc.
+    press(mut s, 'm')
+    assert s.sort == .Mem && s.rows.len() == 1
+    press(mut s, terminal.KEY_ESCAPE)
+    assert s.rows.len() == 33 && s.query.is_empty()
+    press(mut s, '/')
+    type_text(mut s, "20")
+    assert s.rows.len() == 1 + 1 && s.rows[0].name == "node"
+    press(mut s, terminal.KEY_BACKSPACE)
+    press(mut s, terminal.KEY_BACKSPACE)
+    assert s.rows.len() == 33 && s.searching
+}
+
+test "a search without matches opens nothing and says so" {
+    let s = sample_state()
+    press(mut s, '/')
+    s.on_paste("no such\nthing")
+    assert s.rows.len() == 0
+    press(mut s, terminal.KEY_DOWN)
+    press(mut s, terminal.KEY_ENTER)
+    assert s.detail is .None && s.searching
+    let app = tui.TestApp.new<Msg>(40, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("Nothing matches.")
+    press(mut s, terminal.KEY_ESCAPE)
+    assert !s.searching && s.rows.len() == 33
+    // Without a search, Esc leaves the selection alone.
+    press(mut s, terminal.KEY_DOWN)
+    press(mut s, terminal.KEY_ESCAPE)
+    assert s.selected == 1
+    // Pasting does nothing outside a search.
+    s.on_paste("node")
+    assert s.rows.len() == 33
+}
+
+test "the search line and what it found show at every size" {
+    for cols in [24u16, 30, 36, 40, 60, 100, 160] {
+        for rows in [5u16, 8, 11, 12, 20, 40] {
+            let s = sample_state()
+            press(mut s, '/')
+            type_text(mut s, "ode")
+            let app = tui.TestApp.new<Msg>(cols, rows)
+            let last = rows.to_u64() - 1
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.row(last).contains("/ ode") && app.row(last).contains("clear")
+            assert app.contains("node") && !app.contains("postgres")
+            // Back from the details, the search is above the keys if there is room for both.
+            press(mut s, terminal.KEY_ENTER)
+            press(mut s, 'q')
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.row(if rows >= 12 { last - 1 } else { last }).contains("/ ode")
+            assert app.contains("node")
+            // The end of a long search stays in view.
+            press(mut s, '/')
+            type_text(mut s, "${std.text.repeat("x", 200)}END")
+            app.draw { mut v => draw(mut s, mut v) }
+            assert app.row(last).contains("END") && app.row(last).contains("clear")
+        }
+    }
+}
+
+test "tapping find starts a search and tapping clear ends it" {
+    for cols in [27u16, 39, 40, 100] {
+        let s = sample_state()
+        s.compact = true
+        let app = tui.TestApp.new<Msg>(cols, 20)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.row(19).contains("find") && app.row(19).contains("quit")
+        let find = app.row(19).find("find") ?? 0
+        if app.click(find.to_u16(), 19) is .Some(i) { s.update(app.rt.view.msgs[i]) }
+        assert s.searching
+        type_text(mut s, "node")
+        app.draw { mut v => draw(mut s, mut v) }
+        let clear = app.row(19).find("clear") ?? 0
+        if app.click(clear.to_u16(), 19) is .Some(i) { s.update(app.rt.view.msgs[i]) }
+        assert !s.searching && s.query.is_empty() && s.rows.len() == 33
+    }
+}

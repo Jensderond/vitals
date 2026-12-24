@@ -59,12 +59,23 @@ You can tap apps, column titles, and the bottom line, or use these keys:
 | Up, Down | Select an app or a process            |
 | Enter    | Open the details                      |
 | Esc      | Go back                               |
+| `/`      | Search                                |
 | `c`, `m` | Sort by CPU or memory                 |
 | `a`      | Sort by age, to find what you forgot  |
 | `x`      | Stop the open process                 |
 | `g`      | Group by app or list every process    |
 | `d`      | Switch between dashboard and compact  |
 | `q`      | Go back or quit                       |
+
+### Search
+
+Press `/`, or tap `find` at the bottom, and type a part of a name or command, or a
+whole PID. The list changes while you type. An app stays in the list with only the
+processes that match, so its figures cover those.
+
+Press Enter to open the selected app. When you go back, the list still has only what
+you searched for, so that you can sort it. Press `/` to change the search, and Esc to
+clear it.
 
 ### Use the dashboard
 

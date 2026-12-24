@@ -10,9 +10,10 @@ const USAGE: str = """
       vitals --version  show the version
       vitals --help     show this text
 
-    Keys: up/down select, enter details, esc back, c sort by CPU,
-    m sort by memory, a sort by age, g group by app or list processes,
-    x stop the open process, d dashboard or compact view, q quit.
+    Keys: up/down select, enter details, esc back, / search,
+    c sort by CPU, m sort by memory, a sort by age,
+    g group by app or list processes, x stop the open process,
+    d dashboard or compact view, q quit.
     You can also tap rows, column titles and the bottom line.
 
     100% CPU is one full core, so an app can go above 100%.
@@ -106,7 +107,12 @@ pub fn main() -> u8 {
                 draw(mut s, mut v)
             },
             { mut s, move msg => s.update(msg) },
-            { mut s, ev, _ => s.on_event(ev) },
+            { mut s, ev, input =>
+                if ev is .Paste { span } {
+                    let from = span.off.to_u64()
+                    s.on_paste(std.text.from_utf8_lossy(input[from..from + span.len.to_u64()]))
+                } else { s.on_event(ev) }
+            },
         )
         if status == 0 { 0 } else {
             std.sys.Stdio.eprintln("vitals: the live view needs a terminal. Try vitals --once.")

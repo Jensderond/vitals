@@ -8,6 +8,8 @@ pub enum Msg {
     ToggleDashboard
     Open { row: u64 }
     OpenProcess { pid: u64 }
+    Search
+    ClearSearch
     AskStop
     ConfirmStop
     CancelStop
@@ -25,6 +27,11 @@ pub struct State {
     /// when the order changes. Empty means the selection stays on the top row.
     pub selected_key: str = ""
     pub top: u64 = 0
+    /// Whether keys go to the search line.
+    pub searching: bool = false
+    priv input: tui.TextInputState = tui.TextInputState.single_line()
+    /// What the user searches for, in lower case. Empty means the list has everything.
+    pub query: str = ""
     /// The key of the row whose details are open.
     pub detail: Option<str> = .None
     pub detail_top: u64 = 0
@@ -49,7 +56,7 @@ pub struct State {
 
 /// Rebuilds the list after a new sample or a change of order or grouping.
 pub fn State.refresh(mut s: State) {
-    s.rows = build_rows(s.sampler.procs, s.grouped, s.sort)
+    s.rows = build_rows(s.sampler.procs, s.grouped, s.sort, s.query)
     let at: u64 = 0
     if s.selected_key.len() > 0 {
         at = std.num.min(s.selected, s.rows.len().saturating_sub(1))
@@ -58,6 +65,21 @@ pub fn State.refresh(mut s: State) {
         }
     }
     s.selected = at
+}
+
+/// Shows what matches the search line, from the top.
+priv fn State.apply_search(mut s: State) {
+    // The keyboard of a phone adds a space after a word.
+    s.query = std.text.lower(s.input.text().trim())
+    s.selected_key = ""
+    s.refresh()
+}
+
+/// Adds pasted text to the search line.
+pub fn State.on_paste(mut s: State, text: str) -> tui.Action {
+    if !s.searching { return .None }
+    if s.input.paste(text) { s.apply_search() }
+    .Redraw
 }
 
 /// Selects row `at`, or the last row when the list is shorter.
@@ -70,7 +92,7 @@ pub fn State.select(mut s: State, at: u64) {
 /// The processes in the open details, in the order of the list.
 pub fn State.members(s: State) -> Vec<u64> {
     let .Some(key) = s.detail else { return [] }
-    let members = [i for i in 0..s.sampler.procs.len() if row_key(s.sampler.procs[i], s.grouped) == key && (!s.detail_own || s.sampler.procs[i].is_closable())]
+    let members = [i for i in 0..s.sampler.procs.len() if row_key(s.sampler.procs[i], s.grouped) == key && (!s.detail_own || s.sampler.procs[i].is_closable()) && s.sampler.procs[i].matches(s.query)]
     let sort = s.sort
     members.sort_by { a, b => first_by(sort, s.sampler.procs[a].load(), s.sampler.procs[b].load()) }
     members
@@ -147,6 +169,7 @@ pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
         .Open(row) => {
             if row < s.rows.len() {
                 s.select(row)
+                s.searching = false
                 s.detail = .Some(s.rows[row].key.clone())
                 s.detail_top = 0
                 s.detail_own = s.sort == .Age
@@ -165,6 +188,12 @@ pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
                     break
                 }
             }
+        }
+        .Search => { s.searching = true }
+        .ClearSearch => {
+            s.searching = false
+            s.input.clear()
+            s.apply_search()
         }
         .AskStop => {
             if s.open_process() is .Some(i) {
@@ -193,6 +222,20 @@ pub fn State.on_event(mut s: State, ev: terminal.Event) -> tui.Action {
         return .None
     }
     let .Key { code, mods, kind, .. } = ev else { return .None }
+    if s.searching && kind != terminal.KEY_RELEASE {
+        // Letters are text here, but the keys that move through the list still do.
+        if code == terminal.KEY_UP { s.move_by(1, true); return .Redraw }
+        if code == terminal.KEY_DOWN { s.move_by(1, false); return .Redraw }
+        if code == terminal.KEY_PAGE_UP { s.move_by(s.page, true); return .Redraw }
+        if code == terminal.KEY_PAGE_DOWN { s.move_by(s.page, false); return .Redraw }
+        match s.input.handle_key(tui.KeyEvent { code, mods, kind }) {
+            .Submit => { return s.update(.Open(s.selected)) }
+            .Cancel => { return s.update(.ClearSearch) }
+            .Changed => { s.apply_search() }
+            .None => {}
+        }
+        return .Redraw
+    }
     if kind == terminal.KEY_RELEASE || (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .None }
     let in_detail = s.detail is .Some(_)
     if s.stop is .Ask { .. } {
@@ -201,6 +244,7 @@ pub fn State.on_event(mut s: State, ev: terminal.Event) -> tui.Action {
         return .None
     }
     if code == 'q' { return s.update(if in_detail { .Back } else { .Quit }) }
+    if code == terminal.KEY_ESCAPE && !in_detail && !s.query.is_empty() { return s.update(.ClearSearch) }
     if code == terminal.KEY_ESCAPE || code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE || code == 'h' {
         return s.update(.Back)
     }
@@ -220,6 +264,7 @@ pub fn State.on_event(mut s: State, ev: terminal.Event) -> tui.Action {
         }
         return .None
     }
+    if code == '/' { return s.update(.Search) }
     if code == 'g' { return s.update(.ToggleGroup) }
     if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT || code == 'l' {
         return s.update(.Open(s.selected))
@@ -338,15 +383,22 @@ priv const THREE_FIGURES: u16 = 50
 priv const THREADS_WIDTH: u16 = 5
 /// From this many columns on, a list in the dashboard also has the command and the threads.
 priv const WITH_COMMAND: u16 = 70
-/// The bottom line of the list with all its keys is this wide.
+/// The buttons at the bottom of the details, and the one that clears a search, show their keys from this width on.
 priv const NARROW: u16 = 32
+/// The bottom line of the list with all its keys is this wide.
+priv const LIST_KEYS: u16 = 39
+/// And this wide without its keys. A narrower screen has no room for the search button.
+priv const LIST_WORDS: u16 = 27
 
 priv fn draw_list(mut s: State, mut v: tui.View<Msg>, area: Area) {
     let theme = v.theme()
     let has_footer = area.rows >= 12
     let has_notice = has_footer && s.notice.len() > 0
     let overview = if area.in_dashboard { 0 } else { draw_overview(s, mut v, area) }
-    let used = overview + 1 + (if has_footer { 1 } else { 0 }) + (if has_notice { 1 } else { 0 })
+    // The search line takes the place of the bottom line while typing, because its keys are text then.
+    let has_search = s.searching || !s.query.is_empty()
+    let has_hints = has_footer && !s.searching
+    let used = overview + 1 + (if has_hints { 1 } else { 0 }) + (if has_search { 1 } else { 0 }) + (if has_notice { 1 } else { 0 })
     let page = std.num.max(area.rows.to_u64().saturating_sub(used), 1)
     s.page = page
     // Keep the selection on screen, and don't leave empty lines below a list that could fill them.
@@ -372,6 +424,7 @@ priv fn draw_list(mut s: State, mut v: tui.View<Msg>, area: Area) {
         if show_age { column_title(mut v, "AGE", AGE_WIDTH, .Age, by_age) }
     }
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if s.rows.len() == 0 && !s.query.is_empty() { v.text(if by_age { "Nothing you started matches." } else { "Nothing matches." }, .{ dim: true }) }
         for i in s.top..std.num.min(s.top + page, s.rows.len()) {
             let background = if i == s.selected { theme.selected } else { tui.Color {} }
             v.row(.{ background, ..area.line() }) { mut v =>
@@ -394,23 +447,46 @@ priv fn draw_list(mut s: State, mut v: tui.View<Msg>, area: Area) {
         }
     }
     if has_notice { v.text(s.notice, .{ width: .Fill, foreground: accent(theme) }) }
-    if has_footer {
+    if has_search { draw_search(mut s, mut v, area) }
+    if has_hints {
+        let keys = area.cols >= LIST_KEYS
         v.row(area.line()) { mut v =>
-            hint(mut v, area, "c", "cpu", .SortBy(.Cpu))
-            hint(mut v, area, "m", "mem", .SortBy(.Mem))
-            hint(mut v, area, "a", "age", .SortBy(.Age))
-            hint(mut v, area, "g", if s.grouped { "split" } else { "group" }, .ToggleGroup)
-            if s.has_room { hint(mut v, area, "d", if s.compact { "dashboard" } else { "compact" }, .ToggleDashboard) }
-            hint(mut v, area, "q", "quit", .Quit)
+            hint(mut v, keys, "c", "cpu", .SortBy(.Cpu))
+            hint(mut v, keys, "m", "mem", .SortBy(.Mem))
+            hint(mut v, keys, "a", "age", .SortBy(.Age))
+            hint(mut v, keys, "g", if s.grouped { "split" } else { "group" }, .ToggleGroup)
+            if s.has_room { hint(mut v, keys, "d", if s.compact { "dashboard" } else { "compact" }, .ToggleDashboard) }
+            if area.cols >= LIST_WORDS { hint(mut v, keys, "/", "find", .Search) }
+            hint(mut v, keys, "q", "quit", .Quit)
         }
     }
 }
 
+/// `/ node      esc:clear`, with the cursor in it while typing.
+priv fn draw_search(mut s: State, mut v: tui.View<Msg>, area: Area) {
+    let theme = v.theme()
+    let keys = area.cols >= NARROW
+    // The slash, the button and the spaces between them take the rest.
+    let width = std.num.min(area.cols, area.max_width).to_u64().saturating_sub(if keys { 12 } else { 8 }).to_u16()
+    v.row(area.line()) { mut v =>
+        v.text("/", .{ foreground: accent(theme), bold: true })
+        v.on_click(.Search)
+        if s.searching {
+            s.input.sync_scroll(width, 1)
+            tui.text_input(mut v, "search", mut s.input, "name, command or PID", .{ placeholder_color: theme.faint.foreground, height: .Fixed(1) })
+        } else {
+            v.text_untrusted(s.input.text(), .{ width: .Fill, bold: true })
+            v.on_click(.Search)
+        }
+        hint(mut v, keys, "esc", "clear", .ClearSearch)
+    }
+}
+
 /// `c:cpu`, which also works as a button. A very narrow screen has room for the word only.
-priv fn hint(mut v: tui.View<Msg>, area: Area, key: str, label: str, msg: Msg) {
+priv fn hint(mut v: tui.View<Msg>, keys: bool, key: str, label: str, msg: Msg) {
     let theme = v.theme()
     v.rich { mut v =>
-        if area.cols >= NARROW {
+        if keys {
             v.span(key, .{ foreground: accent(theme), bold: true })
             v.span(":", .{ dim: true })
         }
@@ -478,8 +554,8 @@ priv fn draw_stop(s: State, mut v: tui.View<Msg>, area: Area, i: u64, roomy: boo
         } else {
             v.row(area.line()) { mut v =>
                 // As wide as `x:force stop`, which was in this place.
-                hint(mut v, area, "n", "don't stop", .CancelStop)
-                hint(mut v, area, "y", "stop it", .ConfirmStop)
+                hint(mut v, area.cols >= NARROW, "n", "don't stop", .CancelStop)
+                hint(mut v, area.cols >= NARROW, "y", "stop it", .ConfirmStop)
             }
         }
         return
@@ -498,7 +574,7 @@ priv fn draw_stop(s: State, mut v: tui.View<Msg>, area: Area, i: u64, roomy: boo
             big_button(mut v, label, danger, .AskStop)
         }
     } else {
-        v.row(area.line()) { mut v => hint(mut v, area, "x", if ignored { "force stop" } else { "stop" }, .AskStop) }
+        v.row(area.line()) { mut v => hint(mut v, area.cols >= NARROW, "x", if ignored { "force stop" } else { "stop" }, .AskStop) }
     }
 }
 
@@ -587,7 +663,9 @@ priv fn draw_processes(mut s: State, mut v: tui.View<Msg>, area: Area, members: 
     if selected >= s.detail_top + page { s.detail_top = selected + 1 - page }
     s.detail_top = std.num.min(s.detail_top, members.len().saturating_sub(page))
     let shown_to = std.num.min(s.detail_top + page, members.len())
-    if spaced { v.text("Choose a process to stop it.", .{ height: .Fixed(1), dim: true }) }
+    // After a search, the other processes of the app are not here.
+    let intro = if s.query.is_empty() { "Choose a process to stop it." } else { "Matches \"${s.input.text().trim()}\". Choose one to stop." }
+    if spaced { v.text_untrusted(intro, .{ width: .Fill, height: .Fixed(1), dim: true }) }
     v.row(ONE_LINE) { mut v =>
         column_title(mut v, "CPU", CPU_WIDTH, .Cpu, s.sort == .Cpu)
         column_title(mut v, "MEM", MEM_WIDTH, .Mem, s.sort == .Mem)

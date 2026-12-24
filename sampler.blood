@@ -230,11 +230,13 @@ pub fn row_key(p: Proc, grouped: bool) -> str { if grouped { p.name.clone() } el
 ///
 /// The oldest processes are those that the system started, which would bury the ones that somebody
 /// forgot to close. So sorting by age keeps only what the user started.
-pub fn build_rows(procs: Vec<Proc>, grouped: bool, sort: Sort) -> Vec<Row> {
+///
+/// A search leaves out the processes that don't match, also when others of the same app do.
+pub fn build_rows(procs: Vec<Proc>, grouped: bool, sort: Sort, query: str = "") -> Vec<Row> {
     let rows: Vec<Row> = []
     let at: Map<str, u64> = Map.new()
     for p in procs {
-        if sort == .Age && !p.is_closable() { continue }
+        if (sort == .Age && !p.is_closable()) || !p.matches(query) { continue }
         let key = row_key(p, grouped)
         let own_kb = p.mem_kb.saturating_sub(p.shared_kb)
         if at.lookup(key) is .Some(i) {
@@ -259,6 +261,11 @@ pub fn build_rows(procs: Vec<Proc>, grouped: bool, sort: Sort) -> Vec<Row> {
 
 /// Whether the user started it and could close it. A zombie has stopped already.
 pub fn Proc.is_closable(p: Proc) -> bool { p.own && p.state != "Z" }
+
+/// Whether its name or command contains `query`, which is in lower case, or `query` is its PID.
+pub fn Proc.matches(p: Proc, query: str) -> bool {
+    query.is_empty() || std.text.lower(p.name).contains(query) || std.text.lower(p.command).contains(query) || "${p.pid}" == query
+}
 
 /// The figures to order by.
 @derive(Copy)

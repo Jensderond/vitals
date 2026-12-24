@@ -99,6 +99,24 @@ pub fn parse_statm(text: str) -> (u64, u64) {
     (number_at(words, 1), number_at(words, 2))
 }
 
+/// The user that a process runs as, from `/proc/PID/status`.
+pub fn parse_uid(text: str) -> Option<u64> {
+    for line in text.lines() {
+        // Real, effective, saved and filesystem user.
+        if line.starts_with("Uid:") {
+            let words = std.text.split_whitespace(line)
+            if words.len() > 2 { return (try std.num.parse_u64(words[2])).ok() }
+        }
+    }
+    .None
+}
+
+/// Whether `/proc/PID/cgroup` says that systemd or Docker runs the process. For root this is all
+/// that tells a service from a program started in a shell.
+pub fn is_service(cgroup: str) -> bool {
+    cgroup.contains("/system.slice/") || cgroup.contains("/init.scope") || cgroup.contains("/docker/")
+}
+
 /// The page size in KiB, from the first `KernelPageSize:` line of `/proc/self/smaps`.
 pub fn parse_page_kb(text: str) -> u64 {
     for line in text.lines() {

@@ -1,0 +1,40 @@
+/// These start a real process on the machine they run on, and stop it.
+namespace vitals
+
+/// Whether the process that `argv` starts is gone within a few seconds of being told to stop.
+priv fn stops(argv: Vec<str>, force: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, MacSys, Signals } {
+    let pid = std.num.parse_u64(run_or_empty(argv).trim()) ?? 0
+    // Let the shell get to the program that it starts.
+    std.sys.Clock.sleep(std.time.millis(300))
+    let start = start_of(pid)
+    if start == 0 { return false }
+    // Another start time is another process, which must survive this.
+    let _ = send_stop(pid, start + 1, true)
+    std.sys.Clock.sleep(std.time.millis(100))
+    if start_of(pid) != start { return false }
+    let _ = send_stop(pid, start, force)
+    for _ in 0..20 {
+        if start_of(pid) != start { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    // Don't leave it behind.
+    let _ = send_stop(pid, start, true)
+    false
+}
+
+test "a process stops when asked, and one that ignores that stops when forced" {
+    provide { std.sys.Host, MacSys, Signals } {
+        assert stops(["/bin/sh", "-c", "sleep 60 >/dev/null 2>&1 & echo $!"].to_vec(), false)
+        let stubborn = ["/bin/sh", "-c", "(trap '' TERM; exec sleep 61) >/dev/null 2>&1 & echo $!"].to_vec()
+        assert !stops(stubborn, false)
+        assert stops(stubborn, true)
+    }
+}
+
+test "the system and other users' processes are never stopped" {
+    provide { std.sys.Host, MacSys, Signals } {
+        assert send_stop(0, 5, true) == .Refused
+        assert send_stop(1, 5, true) == .Refused
+        assert send_stop(4_000_000, 0, true) == .Refused
+    }
+}

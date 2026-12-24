@@ -8,6 +8,21 @@ priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
     std.text.from_utf8_lossy(bytes)
 }
 
+/// The unit of the times in `/proc`, which is the same on every x86-64 and arm64 system.
+priv const TICKS_PER_SECOND: u64 = 100
+
+/// When a process started, or 0 when it is gone. One that stopped stays listed as a zombie until its
+/// parent notices, which in a container without an init process can be never.
+pub fn linux_start(pid: u64) -> u64 needs { std.sys.Fs } {
+    let .Some(stat) = parse_pid_stat(read_or_empty("/proc/$pid/stat")) else { return 0 }
+    if stat.state == "Z" { 0 } else { stat.start }
+}
+
+/// Whether the user with this ID started the process, and not the system.
+pub fn is_linux_own(pid: u64, user: u64) -> bool needs { std.sys.Fs } {
+    parse_uid(read_or_empty("/proc/$pid/status")) == .Some(user) && !is_service(read_or_empty("/proc/$pid/cgroup"))
+}
+
 pub fn first_word(text: str) -> str {
     let words = std.text.split_whitespace(text)
     if words.len() > 0 { words[0].clone() } else { "" }
@@ -16,6 +31,7 @@ pub fn first_word(text: str) -> str {
 pub fn read_linux() -> Reading needs { std.sys.Fs } {
     let ticks = parse_cpu(read_or_empty("/proc/stat"))
     let uptime = first_word(read_or_empty("/proc/uptime"))
+    let uptime_seconds = std.num.parse_u64(uptime[0..uptime.find(".") ?? 0]) ?? 0
     let page_kb = parse_page_kb(read_or_empty("/proc/self/smaps"))
     let procs: Vec<ProcReading> = []
     for entry in std.sys.Fs.list("/proc") ?? [] {
@@ -27,12 +43,13 @@ pub fn read_linux() -> Reading needs { std.sys.Fs } {
             pid, start: stat.start, comm: stat.comm.clone(), state: stat.state.clone(),
             threads: stat.threads, time: stat.ticks, kernel: stat.kernel,
             mem_kb: resident * page_kb, shared_kb: shared * page_kb,
+            age: uptime_seconds.saturating_sub(stat.start / TICKS_PER_SECOND),
         })
     }
     Reading {
         memory: parse_memory(read_or_empty("/proc/meminfo")),
         load: first_word(read_or_empty("/proc/loadavg")),
-        uptime: std.num.parse_u64(uptime[0..uptime.find(".") ?? 0]) ?? 0,
+        uptime: uptime_seconds,
         host: first_word(read_or_empty("/proc/sys/kernel/hostname")),
         // Processes and cores count the same ticks, and all cores together count one per core.
         clock: if ticks.len() > 0 { ticks[0].total } else { 0 },

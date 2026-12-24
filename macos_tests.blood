@@ -4,15 +4,16 @@ namespace vitals
 
 test "ps lines keep names with spaces" {
     let procs = parse_ps("""
-            1 Ss    21344  12:34.56 /sbin/launchd
-          412 S    250000   0:01.23 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
-          500 R+     1200   0:00.00 /bin/ps
-        12345 U         0 1-02:03:04 -zsh
+            1 Ss    21344  12:34.56     0 30-04:00:00 /sbin/launchd
+          412 S    250000   0:01.23   501    01:02:03 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+          500 R+     1200   0:00.00   501       00:00 /bin/ps
+        12345 U         0 1-02:03:04   501       00:42 -zsh
         """)
     assert procs.len() == 3
     assert procs[0].pid == 1 && procs[0].state == "S" && procs[0].mem_kb == 21344 && procs[0].time == 75_456
     assert procs[1].comm == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    assert procs[1].time == 123
+    assert procs[1].time == 123 && procs[1].uid == 501
+    assert procs[0].age == 30 * 86_400 + 4 * 3600 && procs[1].age == 3723 && procs[2].age == 42
     assert procs[2].time == 9_378_400
 }
 
@@ -113,4 +114,18 @@ test "a live reading makes sense on this machine" {
         assert listed
         assert read_macos_commands().contains(own)
     }
+}
+
+test "system services and installed apps don't count as started by hand" {
+    for path in [
+        "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", "/usr/libexec/rapportd",
+        "/Applications/Slack.app/Contents/MacOS/Slack", "/Users/me/Applications/Figma.app/Contents/MacOS/Figma",
+        "/Library/Sentinel/agent.app/Contents/MacOS/agent",
+    ] { assert is_mac_installed(path) }
+    for path in [
+        "/opt/homebrew/bin/node", "/bin/zsh", "/Users/me/Library/Application Support/fnm/v26/bin/node",
+        "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
+        "/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python",
+        "/Users/me/project/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+    ] { assert !is_mac_installed(path) }
 }

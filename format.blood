@@ -27,6 +27,11 @@ pub fn fmt_uptime(seconds: u64) -> str {
     if days > 0 { "${days}d ${hours % 24}h" } else if hours > 0 { "${hours}h ${minutes % 60}m" } else { "${minutes}m" }
 }
 
+/// The largest unit only, to fit a narrow column: `30d`, `4h`, `12m` or `45s`.
+pub fn fmt_age(seconds: u64) -> str {
+    if seconds < 60 { "${seconds}s" } else if seconds < 3600 { "${seconds / 60}m" } else if seconds < 86_400 { "${seconds / 3600}h" } else { "${seconds / 86_400}d" }
+}
+
 /// One block character per core, taller when busier. With more cores than columns, each
 /// character shows the busiest of a few neighbouring cores.
 pub fn core_blocks(cores: Vec<u64>, width: u64) -> str {

@@ -3,7 +3,7 @@ namespace vitals
 priv fn proc(pid: u64, name: str, cpu: u64, mem_kb: u64, shared_kb: u64) -> Proc {
     Proc {
         pid, start: 1, comm: name.clone(), name: name.clone(), command: "/usr/bin/$name --serve",
-        state: "S", threads: 4, ticks: 0, cpu, mem_kb, shared_kb,
+        state: "S", threads: 4, ticks: 0, cpu, mem_kb, shared_kb, age: pid * 60, own: true,
     }
 }
 
@@ -197,4 +197,113 @@ test "a long command scrolls and an app that stopped says so" {
     s.refresh()
     app.draw { mut v => draw(mut s, mut v) }
     assert app.contains("No longer running.") && app.row(0).contains("Back")
+}
+
+test "sorting by age shows what the user started, oldest first" {
+    let s = sample_state()
+    s.sampler.procs[0].own = false
+    s.sampler.procs[33].state = "Z"
+    s.update(.SortBy(.Age))
+    assert s.rows[0].name == "worker28" && s.rows[0].age == 128 * 60
+    // One postgres isn't the user's, and the details agree with the list.
+    for i in 0..s.rows.len() { if s.rows[i].name == "postgres" { assert s.rows[i].count == 1; s.update(.Open(i)); break } }
+    assert s.members().len() == 1
+    s.update(.Back)
+    s.update(.ToggleGroup)
+    let split = tui.TestApp.new<Msg>(40, 20)
+    split.draw { mut v => draw(mut s, mut v) }
+    assert split.contains("YOUR PROCESSES")
+    s.update(.ToggleGroup)
+    s.select(0)
+    for cols in [24u16, 40, 60] {
+        let app = tui.TestApp.new<Msg>(cols, 20)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("AGE▾") && app.contains("2h") && app.contains("MEM")
+        assert app.row(19).contains("cpu") && app.row(19).contains("split") && app.row(19).contains("quit")
+    }
+}
+
+test "ages show their largest unit" {
+    assert fmt_age(0) == "0s" && fmt_age(59) == "59s" && fmt_age(60) == "1m"
+    assert fmt_age(7200) == "2h" && fmt_age(86_399) == "23h" && fmt_age(30 * 86_400) == "30d"
+}
+
+priv fn press(mut s: State, code: u32) { let _ = s.on_event(.Key { code, mods: 0, kind: terminal.KEY_PRESS }) }
+
+test "one process of an app opens, asks before it stops, and goes back to its app" {
+    let s = sample_state()
+    s.update(.Open(1))
+    assert s.open_process() is .None
+    // Nothing to stop until one process is chosen.
+    press(mut s, 'x')
+    assert s.stop == .Idle
+    press(mut s, terminal.KEY_DOWN)
+    press(mut s, terminal.KEY_ENTER)
+    assert s.detail_pid == 10
+    press(mut s, 'y')
+    assert s.stop == .Idle
+    press(mut s, 'x')
+    assert s.stop == .Ask { force: false }
+    press(mut s, 'n')
+    assert s.stop == .Idle && s.detail_pid == 10
+    press(mut s, 'x')
+    press(mut s, 'y')
+    assert s.stop == .Confirmed { force: false }
+    s.stop = .Sent { samples: 0 }
+    s.after_sample()
+    assert !s.ignored_stop()
+    s.after_sample()
+    press(mut s, 'x')
+    assert s.stop == .Ask { force: true }
+    press(mut s, 'q')
+    press(mut s, 'q')
+    assert s.detail is .Some(_) && s.detail_pid == 0
+    press(mut s, 'q')
+    assert s.detail is .None
+}
+
+test "a new process with the same PID is not the one on screen" {
+    let s = sample_state()
+    s.update(.Open(0))
+    s.update(.AskStop)
+    assert s.detail_pid == 20
+    s.sampler.procs[2].start = 2
+    s.after_sample()
+    assert s.open_process() is .None
+    let app = tui.TestApp.new<Msg>(40, 20)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("No longer running.")
+}
+
+test "tapping the same spot twice never confirms a stop" {
+    for rows in [5u16, 8, 12, 17, 18, 30] {
+        for cols in [24u16, 40, 100] {
+            // The second half of these taps is on a process that ignored the first request.
+            for tap in 0..cols * 2 {
+                let x = tap % cols
+                let s = sample_state()
+                s.update(.Open(0))
+                if tap >= cols {
+                    s.update(.AskStop)
+                    s.stop = .Sent { samples: 2 }
+                }
+                let app = tui.TestApp.new<Msg>(cols, rows)
+                app.draw { mut v => draw(mut s, mut v) }
+                let y = rows - (if rows >= 18 { 2 } else { 1 })
+                if app.click(x, y) is .Some(i) { s.update(app.rt.view.msgs[i]) }
+                if !(s.stop is .Ask { .. }) { continue }
+                app.draw { mut v => draw(mut s, mut v) }
+                assert app.contains(if tap >= cols { "Force node" } else { "Stop node?" })
+                if app.click(x, y) is .Some(i) { s.update(app.rt.view.msgs[i]) }
+                assert !(s.stop is .Confirmed { .. })
+            }
+        }
+    }
+}
+
+test "proc files tell the user and whether it is a service" {
+    assert parse_uid("Name:\tnode\nUid:\t1000\t1001\t1000\t1000\nGid:\t5\t5\t5\t5\n") == .Some(1001)
+    assert parse_uid("") is .None
+    assert is_service("0::/system.slice/nginx.service") && is_service("0::/user.slice/user-0.slice/user@0.service/init.scope")
+    assert !is_service("0::/user.slice/user-0.slice/session-3.scope") && !is_service("0::/")
 }

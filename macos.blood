@@ -13,8 +13,9 @@ namespace vitals
 @repr(C)
 pub struct RusageV0 { words: [u64; 12] }
 
-/// Where `ri_phys_footprint` is in `RusageV0`.
+/// Where `ri_phys_footprint` and `ri_proc_start_abstime` are in `RusageV0`.
 priv const FOOTPRINT_WORD: u64 = 9
+priv const START_WORD: u64 = 10
 priv const PROCESSOR_CPU_LOAD_INFO: i32 = 2
 /// Ticks per core: user, system, idle and nice.
 priv const CORE_WORDS: u64 = 4
@@ -33,6 +34,8 @@ pub shareable extern service MacSys {
     priv fn free_memory(task: u32, at: u64, bytes: u64) -> i32 = "vm_deallocate";
     @target(os: "macos")
     priv fn rusage(pid: i32, flavor: i32, mut info: RusageV0) -> i32 = "proc_pid_rusage";
+    @target(os: "macos")
+    priv fn pid_path(pid: i32, @ptr mut into: [u8], bytes: u32) -> i32 = "proc_pidpath";
 }
 
 /// The kernel's handles for this machine and this process. Asking for them again each time would
@@ -65,7 +68,7 @@ pub fn run_or_empty(argv: Vec<str>) -> str needs { std.sys.Process } {
 /// `-ww` keeps long lines whole. Each column has its own `-o`, because macOS takes everything after
 /// `=` as the title of that column.
 pub fn ps_processes() -> Vec<str> {
-    ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", "state=", "-o", "rss=", "-o", "time=", "-o", "comm="].to_vec()
+    ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", "state=", "-o", "rss=", "-o", "time=", "-o", "uid=", "-o", "etime=", "-o", "comm="].to_vec()
 }
 
 pub fn ps_commands() -> Vec<str> { ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", "args="].to_vec() }
@@ -84,8 +87,12 @@ pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading n
     let clock = std.sys.Clock.now()
     let others: Vec<u64> = []
     for i in 0..procs.len() {
-        let own = footprint_kb(procs[i].pid)
-        if own > 0 { procs[i].mem_kb = own } else { others.push(i) }
+        if read_rusage(procs[i].pid) is .Some(info) {
+            procs[i].mem_kb = info.words[FOOTPRINT_WORD] / 1024
+            procs[i].start = info.words[START_WORD]
+        } else {
+            others.push(i)
+        }
     }
     if others.len() > 0 {
         if footprints.read_at == 0 || clock.saturating_sub(footprints.read_at) >= FOOTPRINTS_NS {
@@ -110,12 +117,37 @@ pub fn read_macos_commands() -> Map<u64, str> needs { std.sys.Process } {
     parse_ps_commands(run_or_empty(ps_commands()))
 }
 
-/// The memory figure that Activity Monitor shows, or 0 when the kernel won't tell, as for other users' processes.
-priv fn footprint_kb(pid: u64) -> u64 needs { MacSys } {
-    if !(std.os.target() is .MacOs) { return 0 }
+/// What the kernel tells about a process, such as the memory figure that Activity Monitor shows. It
+/// tells nothing about other users' processes.
+priv fn read_rusage(pid: u64) -> Option<RusageV0> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return .None }
     let info = RusageV0 { words: [0u64; 12] }
-    if MacSys.rusage(pid.to_i32(), 0, mut info) != 0 { return 0 }
-    info.words[FOOTPRINT_WORD] / 1024
+    if MacSys.rusage(pid.to_i32(), 0, mut info) == 0 { .Some(info) } else { .None }
+}
+
+pub fn macos_start(pid: u64) -> u64 needs { MacSys } {
+    if read_rusage(pid) is .Some(info) { info.words[START_WORD] } else { 0 }
+}
+
+/// The file of the program that a process runs, or `comm` when the kernel won't tell. `ps` gives
+/// only a name for programs that were started by name.
+pub fn macos_program(pid: u64, comm: str) -> str needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return comm.clone() }
+    let path: [u8; 4096] = [0u8; 4096]
+    let length = MacSys.pid_path(pid.to_i32(), mut path, 4096)
+    if length <= 0 { return comm.clone() }
+    std.text.from_utf8_lossy(path[0..std.num.min(length.to_u64(), 4096)])
+}
+
+/// Whether a program is part of macOS or of an installed app, and so not one that the user started
+/// by hand.
+pub fn is_mac_installed(path: str) -> bool {
+    for dir in ["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/", "/Library/Developer/PrivateFrameworks/"] {
+        if path.starts_with(dir) { return true }
+    }
+    // Compilers in Xcode's app and Python, which is an app of its own, run the user's programs.
+    if path.contains(".app/Contents/Developer/") || path.contains("/Python.app/") { return false }
+    path.contains("/Applications/") || (path.starts_with("/Library/") && path.contains(".app/"))
 }
 
 priv fn read_core_ticks(mut ports: MachPorts) -> Vec<CpuTicks> needs { MacSys } {
@@ -178,14 +210,16 @@ pub fn parse_ps(text: str) -> Vec<ProcReading> {
     let out: Vec<ProcReading> = []
     for line in text.lines() {
         let words = std.text.split_whitespace(line)
-        if words.len() < 5 { continue }
+        if words.len() < 7 { continue }
         let pid = std.num.parse_u64(words[0]) ?? 0
-        let comm = after_words(line, 4)
+        let comm = after_words(line, 6)
         // `ps` lists itself, and is gone by the time anybody reads this.
         if pid == 0 || comm == "/bin/ps" || comm == "ps" { continue }
         out.push(ProcReading {
             pid, comm, state: words[1][0..1].clone(), time: parse_cpu_time(words[3]),
-            mem_kb: std.num.parse_u64(words[2]) ?? 0,
+            mem_kb: std.num.parse_u64(words[2]) ?? 0, uid: std.num.parse_u64(words[4]) ?? 0,
+            // The same format as the CPU time, without the decimals.
+            age: parse_cpu_time(words[5]) / 100,
         })
     }
     out

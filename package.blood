@@ -4,8 +4,8 @@ Package {
     version: "0.1.0"
     entry: "vitals.main"
     toolchain: "0.0.22"
-    // The macOS calls in macos.blood.
-    ffi: Ffi { symbols: ["mach_host_self", "task_self_trap", "host_processor_info", "vm_read_overwrite", "vm_deallocate", "proc_pid_rusage"] }
+    // The macOS calls in macos.blood, and `kill` in stop.blood.
+    ffi: Ffi { symbols: ["mach_host_self", "task_self_trap", "host_processor_info", "vm_read_overwrite", "vm_deallocate", "proc_pid_rusage", "proc_pidpath", "kill"] }
     deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
     grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
 }

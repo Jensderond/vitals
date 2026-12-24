@@ -1,9 +1,10 @@
 # Vitals
 
 A system monitor for small terminals, made for checking a machine from your
-phone. It shows which apps use the CPU and memory, works with touch, and keeps
-working when the keyboard takes half the screen. It runs on Linux and macOS and
-is written in [Blood](https://github.com/anomalyco/blood).
+phone. It shows which apps use the CPU and memory, and finds and stops programs
+you forgot about. It works with touch and keeps working when the keyboard takes
+half the screen. It runs on Linux and macOS and is written in
+[Blood](https://github.com/anomalyco/blood).
 
 ```text
 webserver             up 12d 0h  load 2.31
@@ -17,7 +18,7 @@ java                            16%   1.8G
 redis-server                     3%   148M
 dockerd                          2%    96M
 nginx x2                         2%    46M
-c:cpu m:mem g:split q:quit
+c:cpu m:mem a:age g:split q:quit
 ```
 
 Tap an app, or press Enter, to see its processes:
@@ -26,12 +27,12 @@ Tap an app, or press Enter, to see its processes:
  ← Back  node
 CPU ██████▎░░░░░░░░░░░░░░░░ 1.6 of 6 cores
 MEM ██▎░░░░░░░░░░░░░░░░░░░░░░░░░ 1.3G (8%)
-  CPU▾   MEM  PID
-  124%   612M 2210     sleeping
+  CPU▾   MEM  PID        AGE
+  124%   612M 2210        5h sleeping
   node /srv/shop/server.js
-   31%   388M 2214     sleeping
+   31%   388M 2214        5h sleeping
   node /srv/shop/worker.js --queue mail
-    9%   341M 2231     sleeping
+    9%   341M 2231       12d sleeping
   node /srv/shop/worker.js --queue images
 ```
 
@@ -75,12 +76,27 @@ You can tap apps, column titles, and the bottom line, or use these keys:
 
 | Key      | Action                                |
 | -------- | ------------------------------------- |
-| Up, Down | Select an app or scroll its processes |
+| Up, Down | Select an app or a process            |
 | Enter    | Open the details                      |
 | Esc      | Go back                               |
 | `c`, `m` | Sort by CPU or memory                 |
+| `a`      | Sort by age, to find what you forgot  |
+| `x`      | Stop the open process                 |
 | `g`      | Group by app or list every process    |
 | `q`      | Go back or quit                       |
+
+### Close what you forgot about
+
+Press `a` to see how long your programs have been running, with the oldest first,
+such as a dev server from last month. This list leaves out what you didn't start
+yourself: system services, other users' processes and, on macOS, installed apps.
+
+Open a process and press `x` to stop it. Vitals asks you to confirm with `y`, and
+then asks the process to stop, so it can clean up. If it is still running a few
+seconds later, you can force it. You can't stop processes of other users unless
+you run Vitals as root.
+
+### What the figures mean
 
 A CPU figure of 100% is one full core, so an app can go above it. The memory of
 an app counts what its processes share only once on Linux. On macOS, it adds up

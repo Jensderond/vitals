@@ -1,0 +1,38 @@
+/// Stops a process, after checking that it still is the one the user chose.
+namespace vitals
+
+pub shareable extern service Signals {
+    priv fn kill(pid: i32, signal: i32) -> i32 = "kill";
+}
+
+priv const SIGKILL: i32 = 9
+priv const SIGTERM: i32 = 15
+
+/// How far the user got with stopping the process on screen.
+@derive(Copy, Eq, Show)
+pub enum Stop {
+    Idle
+    /// Waiting for the user to confirm.
+    Ask { force: bool }
+    /// Confirmed, and to be sent before the next frame.
+    Confirmed { force: bool }
+    /// Sent. `samples` counts the readings since then, to tell when a process ignores it.
+    Sent { samples: u64 }
+    Refused
+}
+
+/// When the process with this PID started, in the unit of `ProcReading.start`. 0 when it is gone or
+/// when the system doesn't tell.
+priv fn start_of(pid: u64) -> u64 needs { std.sys.Fs, MacSys } {
+    if std.os.target() is .MacOs { macos_start(pid) } else { linux_start(pid) }
+}
+
+/// Asks a process to stop, or makes it stop when `force`. A PID can go to a new process as soon as
+/// the old one is gone, so nothing is sent unless `start` still matches.
+pub fn send_stop(pid: u64, start: u64, force: bool) -> Stop needs { std.sys.Fs, MacSys, Signals } {
+    // PID 1 runs the system, and 0 would mean every process in the group of vitals. Without a start
+    // time the process belongs to somebody else.
+    if pid <= 1 || start == 0 { return .Refused }
+    if start_of(pid) != start { return .Sent { samples: 0 } }
+    if Signals.kill(pid.to_i32(), if force { SIGKILL } else { SIGTERM }) == 0 { .Sent { samples: 0 } } else { .Refused }
+}

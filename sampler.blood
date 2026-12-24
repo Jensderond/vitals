@@ -15,6 +15,10 @@ pub struct Proc {
     pub mem_kb: u64
     /// The part of `mem_kb` that other processes can share.
     pub shared_kb: u64
+    /// Seconds since it started.
+    pub age: u64
+    /// Whether the user started it, and not the system or an installed app.
+    pub own: bool
 }
 
 /// One look at the system, in the same form on Linux and macOS.
@@ -46,6 +50,10 @@ pub struct ProcReading {
     pub kernel: bool = false
     pub mem_kb: u64
     pub shared_kb: u64 = 0
+    /// Seconds since it started.
+    pub age: u64
+    /// The user it runs as. Only on macOS, where `ps` tells it along with the rest.
+    pub uid: u64 = 0
 }
 
 pub struct Sampler {
@@ -88,6 +96,7 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
         s.cores = [usage(s.ticks[i], r.ticks[i]) for i in 1..r.ticks.len()]
     }
 
+    let user = (std.os.current_euid() ?? 0).to_u64()
     let known: Map<u64, u64> = Map.new()
     for i in 0..s.procs.len() { known.insert(s.procs[i].pid, i) }
     let commands: Option<Map<u64, str>> = .None
@@ -97,6 +106,7 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
         let command = ""
         let cpu: u64 = 0
         let same = false
+        let own = false
         if known.lookup(p.pid) is .Some(at) {
             if s.procs[at].start == p.start {
                 cpu = permille(p.time.saturating_sub(s.procs[at].ticks) * r.clock_rate, elapsed)
@@ -105,6 +115,7 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
                 if same {
                     name = s.procs[at].name.clone()
                     command = s.procs[at].command.clone()
+                    own = s.procs[at].own
                 }
             }
         }
@@ -113,9 +124,11 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
                 // One run of `ps` gives every command line, so ask at most once per sample.
                 if commands is .None { commands = .Some(read_macos_commands()) }
                 name = mac_app_name(p.comm)
+                own = p.uid == user && !is_mac_installed(macos_program(p.pid, p.comm))
                 command = match commands { .Some(all) => all.get(p.pid) ?? p.comm.clone(), .None => p.comm.clone() }
             } else {
                 let args = read_linux_args(p.pid)
+                own = !p.kernel && is_linux_own(p.pid, user)
                 name = if p.kernel { "kernel" } else { app_name(p.comm, args) }
                 command = if args.len() > 0 { std.text.join(args, " ") } else { "[${p.comm}]" }
             }
@@ -123,6 +136,7 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
         procs.push(Proc {
             pid: p.pid, start: p.start, comm: p.comm.clone(), name, command, state: p.state.clone(),
             threads: p.threads, ticks: p.time, cpu, mem_kb: p.mem_kb, shared_kb: p.shared_kb,
+            age: p.age, own,
         })
     }
     s.procs = procs
@@ -140,7 +154,7 @@ priv fn usage(before: CpuTicks, after: CpuTicks) -> u64 {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Sort { Cpu, Mem }
+pub enum Sort { Cpu, Mem, Age }
 
 /// One line in the list: an app with all its processes, or a single process.
 pub struct Row {
@@ -150,6 +164,8 @@ pub struct Row {
     pub cpu: u64
     pub mem_kb: u64
     priv shared_kb: u64
+    /// The age of its oldest process.
+    pub age: u64
 }
 
 /// The key of the row that `p` belongs to.
@@ -159,10 +175,14 @@ pub fn row_key(p: Proc, grouped: bool) -> str { if grouped { p.name.clone() } el
 ///
 /// Processes of one app share memory. Adding up their totals would count that memory many times,
 /// so an app's memory is everything its processes don't share, plus the largest shared part once.
+///
+/// The oldest processes are those that the system started, which would bury the ones that somebody
+/// forgot to close. So sorting by age keeps only what the user started.
 pub fn build_rows(procs: Vec<Proc>, grouped: bool, sort: Sort) -> Vec<Row> {
     let rows: Vec<Row> = []
     let at: Map<str, u64> = Map.new()
     for p in procs {
+        if sort == .Age && !p.is_closable() { continue }
         let key = row_key(p, grouped)
         let own_kb = p.mem_kb.saturating_sub(p.shared_kb)
         if at.lookup(key) is .Some(i) {
@@ -170,22 +190,38 @@ pub fn build_rows(procs: Vec<Proc>, grouped: bool, sort: Sort) -> Vec<Row> {
             rows[i].cpu += p.cpu
             rows[i].mem_kb += own_kb
             rows[i].shared_kb = std.num.max(rows[i].shared_kb, p.shared_kb)
+            rows[i].age = std.num.max(rows[i].age, p.age)
         } else {
             at.insert(key.clone(), rows.len())
-            rows.push(Row { key, name: p.name.clone(), count: 1, cpu: p.cpu, mem_kb: own_kb, shared_kb: p.shared_kb })
+            rows.push(Row { key, name: p.name.clone(), count: 1, cpu: p.cpu, mem_kb: own_kb, shared_kb: p.shared_kb, age: p.age })
         }
     }
     for row in mut rows { row.mem_kb += row.shared_kb }
-    rows.sort_by { a, b => heavier_first(sort, a.cpu, a.mem_kb, b.cpu, b.mem_kb) }
+    rows.sort_by { a, b => first_by(sort, Load { cpu: a.cpu, mem_kb: a.mem_kb, age: a.age }, Load { cpu: b.cpu, mem_kb: b.mem_kb, age: b.age }) }
     rows
 }
 
-/// Orders by the chosen column and settles ties with the other one.
-pub fn heavier_first(sort: Sort, a_cpu: u64, a_mem: u64, b_cpu: u64, b_mem: u64) -> Ordering {
-    let by_cpu = b_cpu.cmp(a_cpu)
-    let by_mem = b_mem.cmp(a_mem)
+/// Whether the user started it and could close it. A zombie has stopped already.
+pub fn Proc.is_closable(p: Proc) -> bool { p.own && p.state != "Z" }
+
+/// The figures to order by.
+@derive(Copy)
+pub struct Load {
+    pub cpu: u64
+    pub mem_kb: u64
+    pub age: u64
+}
+
+pub fn Proc.load(p: Proc) -> Load { Load { cpu: p.cpu, mem_kb: p.mem_kb, age: p.age } }
+
+/// Orders by the chosen column, with the highest first, and settles ties with another one.
+pub fn first_by(sort: Sort, a: Load, b: Load) -> Ordering {
+    let by_cpu = b.cpu.cmp(a.cpu)
+    let by_mem = b.mem_kb.cmp(a.mem_kb)
+    let by_age = b.age.cmp(a.age)
     match sort {
         .Cpu => if by_cpu is .Equal { by_mem } else { by_cpu },
         .Mem => if by_mem is .Equal { by_cpu } else { by_mem },
+        .Age => if by_age is .Equal { by_mem } else { by_age },
     }
 }

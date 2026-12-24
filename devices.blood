@@ -1,0 +1,89 @@
+/// Disks and network, which only the dashboard shows. Both systems tell these through text that is
+/// almost the same.
+namespace vitals
+
+/// Bytes since the system started, over all network cards.
+@derive(Copy, Eq, Show)
+pub struct Traffic {
+    pub received: u64 = 0
+    pub sent: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct Disk {
+    pub mount: str
+    pub used_kb: u64
+    pub total_kb: u64
+}
+
+/// Whether this is a way out of the machine. Traffic of containers and VPNs also goes through a real
+/// network card, so counting those too would count it twice.
+priv fn is_network_card(name: str) -> bool {
+    for prefix in ["lo", "veth", "docker", "br-", "virbr", "tun", "tap", "wg", "tailscale", "cni", "flannel", "cali", "utun", "bridge", "awdl", "llw", "ap", "gif", "stf", "vmenet"] {
+        if name.starts_with(prefix) { return false }
+    }
+    true
+}
+
+/// Reads `/proc/net/dev`. The first number can follow the name without a space.
+pub fn parse_net_dev(text: str) -> Traffic {
+    let sum = Traffic {}
+    for line in text.lines() {
+        let colon = line.find(":") ?? 0
+        if colon == 0 || !is_network_card(line[0..colon].trim()) { continue }
+        let words = std.text.split_whitespace(line[colon + 1..line.len()])
+        sum.received += number_at(words, 0)
+        sum.sent += number_at(words, 8)
+    }
+    sum
+}
+
+/// Reads what `netstat -ibn` prints on macOS. A card has one line per address with the same numbers,
+/// so only the line of the card itself counts. That line can lack an address, so the columns count
+/// from the end.
+pub fn parse_netstat(text: str) -> Traffic {
+    let sum = Traffic {}
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 10 || !words[2].starts_with("<Link#") || !is_network_card(words[0]) { continue }
+        sum.received += number_at(words, words.len() - 5)
+        sum.sent += number_at(words, words.len() - 2)
+    }
+    sum
+}
+
+/// Reads what `df -kP` prints, with the system disk first and then the largest.
+///
+/// On macOS the volumes of one disk share its free space, so there `shared_space` counts everything
+/// that isn't free as used. The volumes that make up the system would all show the same.
+pub fn parse_df(text: str, shared_space: bool) -> Vec<Disk> {
+    let out: Vec<Disk> = []
+    let seen: Set<str> = Set.new()
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 6 { continue }
+        let mount = after_words(line, 5)
+        let is_disk = words[0].contains("/") && !words[0].starts_with("/dev/loop") && !mount.starts_with("/System/Volumes/")
+        let total_kb = number_at(words, 1)
+        if total_kb == 0 || (!is_disk && mount != "/") { continue }
+        // The same disk can be mounted in more than one place.
+        if !seen.insert(words[0].clone()) { continue }
+        let used_kb = if shared_space { total_kb.saturating_sub(number_at(words, 3)) } else { number_at(words, 2) }
+        out.push(Disk { mount, used_kb, total_kb })
+    }
+    out.sort_by { a, b =>
+        if a.mount == "/" { Ordering.Less } else if b.mount == "/" { Ordering.Greater } else { b.total_kb.cmp(a.total_kb) }
+    }
+    out
+}
+
+pub fn read_traffic() -> Traffic needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs { parse_netstat(run_or_empty(["/usr/sbin/netstat", "-ibn"].to_vec())) } else { parse_net_dev(read_or_empty("/proc/net/dev")) }
+}
+
+pub fn read_disks() -> Vec<Disk> needs { std.sys.Process } {
+    // `-l` leaves out network drives, which can take forever to answer. Alpine's `df` doesn't have it.
+    let text = run_or_empty(["df", "-klP"].to_vec())
+    if text.len() == 0 { text = run_or_empty(["df", "-kP"].to_vec()) }
+    parse_df(text, std.os.target() is .MacOs)
+}

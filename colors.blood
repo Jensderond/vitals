@@ -1,0 +1,123 @@
+/// Colors that change smoothly with the figure they stand for. They are 24-bit, and the terminal
+/// library picks the nearest ones on a terminal with fewer colors.
+namespace vitals
+
+/// A color for some level, in permille.
+@derive(Copy)
+priv struct Stop24 {
+    at: u64
+    r: u64
+    g: u64
+    b: u64
+}
+
+/// What a color stands for. Each part of the dashboard has a range of its own.
+@derive(Copy, Eq, Show)
+pub enum Ramp { Load, Memory, Cached, Swap, Down, Up }
+
+priv fn stop(at: u64, hex: u64) -> Stop24 { Stop24 { at, r: hex >> 16, g: (hex >> 8) & 255, b: hex & 255 } }
+
+priv fn Ramp.stops(ramp: Ramp) -> Vec<Stop24> {
+    match ramp {
+        // Most machines do little most of the time, so half of the colors are for the lowest quarter.
+        .Load => [stop(0, 0x4f8df7), stop(60, 0x22c7e6), stop(250, 0x34d399), stop(600, 0xfacc15), stop(850, 0xfb7a3c), stop(1000, 0xf43f5e)].to_vec(),
+        .Memory => [stop(0, 0x8b7cf8), stop(400, 0xc074f5), stop(750, 0xf06bc0), stop(1000, 0xf43f5e)].to_vec(),
+        .Cached => [stop(0, 0x3f83f8), stop(1000, 0x5eead4)].to_vec(),
+        .Swap => [stop(0, 0xeab308), stop(500, 0xf59042), stop(1000, 0xf43f5e)].to_vec(),
+        .Down => [stop(0, 0x3f7df0), stop(500, 0x22c7e6), stop(1000, 0x7ff5c8)].to_vec(),
+        .Up => [stop(0, 0x9a5cf0), stop(500, 0xe05cd0), stop(1000, 0xffb088)].to_vec(),
+    }
+}
+
+/// How many different colors a range has. Neighbours with the same color cost no extra bytes, which
+/// matters over a slow connection.
+priv const SHADES: u64 = 40
+
+/// The color for a level in permille. It is darker on a light background, to stay readable.
+pub fn Ramp.at(ramp: Ramp, theme: tui.Theme, level: u64) -> tui.Color {
+    let stops = ramp.stops()
+    let shade = std.num.min(level, 1000) * SHADES / 1000 * 1000 / SHADES
+    let i: u64 = 1
+    while i + 1 < stops.len() && stops[i].at < shade { i += 1 }
+    let a = stops[i - 1]
+    let b = stops[i]
+    let part = shade.saturating_sub(a.at)
+    let whole = b.at - a.at
+    let dark = if theme.mode is .Light { 60u64 } else { 100u64 }
+    let r = (a.r * (whole - part) + b.r * part) / whole * dark / 100
+    let g = (a.g * (whole - part) + b.g * part) / whole * dark / 100
+    let b = (a.b * (whole - part) + b.b * part) / whole * dark / 100
+    tui.Color.rgb(r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+/// One line of characters that each have a color. Neighbours with the same color become one piece.
+priv struct Painter {
+    text: str = ""
+    ink: tui.Color = tui.Color {}
+}
+
+priv fn Painter.add(mut p: Painter, mut v: tui.View<Msg>, char: u32, ink: tui.Color) {
+    // The color of a space doesn't show.
+    if ink != p.ink && char != ' ' {
+        p.finish(mut v)
+        p.ink = ink
+    }
+    std.text.push_char(mut p.text, std.text.Char(char))
+}
+
+priv fn Painter.finish(mut p: Painter, mut v: tui.View<Msg>) {
+    if p.text.len() > 0 { v.span(p.text, .{ foreground: p.ink }) }
+    p.text = ""
+}
+
+/// `██████▍░░░░`, where each part of the bar has the color of the level it reaches.
+pub fn draw_bar(mut v: tui.View<Msg>, ramp: Ramp, level: u64, width: u64) {
+    let theme = v.theme()
+    let eighths = std.num.min(level, 1000) * width * 8 / 1000
+    v.rich(.{ width: .Fixed(width.to_u16()), height: .Fixed(1) }) { mut v =>
+        let p = Painter {}
+        for x in 0..width {
+            let filled = std.num.min(eighths.saturating_sub(x * 8), 8)
+            if filled == 0 { p.add(mut v, 0x2591, theme.border) } else {
+                // From a full block down to an eighth of one.
+                p.add(mut v, 0x2590 - filled.to_u32(), ramp.at(theme, (x + 1) * 1000 / width))
+            }
+        }
+        p.finish(mut v)
+    }
+}
+
+/// A graph in which each character has the color of the level it reaches, so a busy moment stands
+/// out from a quiet one, and a peak changes color on its way up.
+pub fn draw_graph(mut v: tui.View<Msg>, ramp: Ramp, history: Vec<u64>, max: u64, width: u16, height: u16) {
+    let theme = v.theme()
+    let lines = graph(history, max, width.to_u64(), height.to_u64())
+    let columns = width.to_u64() * 2
+    for i in 0..lines.len() {
+        let top = (lines.len() - i) * 1000 / lines.len()
+        v.rich(.{ width: .Fixed(width), height: .Fixed(1) }) { mut v =>
+            let p = Painter {}
+            let x: u64 = 0
+            for char in lines[i].chars() {
+                let value = std.num.max(graph_value(history, x * 2, columns), graph_value(history, x * 2 + 1, columns))
+                p.add(mut v, char, ramp.at(theme, std.num.min(permille(std.num.min(value, max), max), top)))
+                x += 1
+            }
+            p.finish(mut v)
+        }
+    }
+}
+
+/// One block per core in the color of its load, as in `core_blocks`.
+pub fn draw_core_blocks(mut v: tui.View<Msg>, cores: Vec<u64>, width: u64, options: tui.TextOptions) {
+    let theme = v.theme()
+    v.rich(options) { mut v =>
+        let p = Painter {}
+        for char in core_blocks(cores, width).chars() { p.add(mut v, char, Ramp.Load.at(theme, (char.to_u64() - 0x2581) * 1000 / 7)) }
+        p.finish(mut v)
+    }
+}
+
+/// The color of what you can press. The accent of the terminal library is red, which reads as a
+/// warning here and looks the same as the button that stops a process.
+pub fn accent(theme: tui.Theme) -> tui.Color { Ramp.Down.at(theme, 500) }

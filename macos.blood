@@ -80,8 +80,9 @@ pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading n
         "/usr/sbin/sysctl", "hw.memsize", "vm.loadavg", "vm.swapusage", "kern.boottime", "kern.hostname",
     ].to_vec())
     let memory = parse_sysctl_memory(info)
-    let used_kb = parse_vm_stat(run_or_empty(["/usr/bin/vm_stat"].to_vec()))
-    memory.available_kb = memory.total_kb.saturating_sub(used_kb)
+    let pages = parse_vm_stat(run_or_empty(["/usr/bin/vm_stat"].to_vec()))
+    memory.available_kb = memory.total_kb.saturating_sub(pages.used_kb)
+    memory.cached_kb = pages.cached_kb
     let procs = parse_ps(run_or_empty(ps_processes()))
     // Right after `ps`, because the CPU times are from this moment and `top` can take a while.
     let clock = std.sys.Clock.now()
@@ -292,20 +293,25 @@ pub fn parse_sysctl_memory(text: str) -> Memory {
     }
 }
 
-/// The load of the last minute from `{ 1.50 1.60 1.70 }`.
-pub fn parse_load(text: str) -> str {
-    let words = std.text.split_whitespace(sysctl_value(text, "vm.loadavg"))
-    if words.len() > 1 { words[1].clone() } else { "" }
-}
+/// The load of the last 1, 5 and 15 minutes from `{ 1.50 1.60 1.70 }`.
+pub fn parse_load(text: str) -> str { words_from(sysctl_value(text, "vm.loadavg"), 1, 3) }
 
 /// The start of the system in Unix seconds, from `{ sec = 1700000000, usec = 5 }`.
 pub fn parse_boot_time(text: str) -> u64 { hundredths(value_after(sysctl_value(text, "kern.boottime"), "sec")) / 100 }
 
-/// Used memory in KiB as Activity Monitor counts it: app memory, wired memory and compressed memory.
-pub fn parse_vm_stat(text: str) -> u64 {
+@derive(Copy, Eq, Show)
+pub struct VmPages {
+    pub used_kb: u64
+    pub cached_kb: u64
+}
+
+/// Memory as Activity Monitor counts it. Used is app memory, wired memory and compressed memory, and
+/// cached is files and what apps said they can do without.
+pub fn parse_vm_stat(text: str) -> VmPages {
     let page_kb: u64 = 16
     let used: u64 = 0
     let purgeable: u64 = 0
+    let files: u64 = 0
     for line in text.lines() {
         let words = std.text.split_whitespace(line)
         if words.len() < 2 { continue }
@@ -315,8 +321,9 @@ pub fn parse_vm_stat(text: str) -> u64 {
         let pages = hundredths(words[words.len() - 1]) / 100
         if line.starts_with("Anonymous pages:") || line.starts_with("Pages wired down:") || line.starts_with("Pages occupied by compressor:") { used += pages }
         if line.starts_with("Pages purgeable:") { purgeable = pages }
+        if line.starts_with("File-backed pages:") { files = pages }
     }
-    used.saturating_sub(purgeable) * page_kb
+    VmPages { used_kb: used.saturating_sub(purgeable) * page_kb, cached_kb: (files + purgeable) * page_kb }
 }
 
 /// The name to show for a program: the app it belongs to, so that all the helpers of

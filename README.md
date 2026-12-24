@@ -1,9 +1,10 @@
 # Vitals
 
-A system monitor for small terminals, made for checking a machine from your
-phone. It shows which apps use the CPU and memory, and finds and stops programs
-you forgot about. It works with touch and keeps working when the keyboard takes
-half the screen. It runs on Linux and macOS and is written in
+A system monitor that fits your screen, from a phone to a big terminal. It shows
+which apps use the CPU and memory, and finds and stops programs you forgot about.
+On a phone it works with touch and keeps working when the keyboard takes half the
+screen. With more room it becomes a dashboard with graphs, disks, and network. It
+runs on Linux and macOS and is written in
 [Blood](https://github.com/anomalyco/blood).
 
 ```text
@@ -86,7 +87,19 @@ You can tap apps, column titles, and the bottom line, or use these keys:
 | `a`      | Sort by age, to find what you forgot  |
 | `x`      | Stop the open process                 |
 | `g`      | Group by app or list every process    |
+| `d`      | Switch between dashboard and compact  |
 | `q`      | Go back or quit                       |
+
+### Use the dashboard
+
+From 100 columns and 24 rows on, Vitals shows the dashboard: the CPU history and
+every core at the top, memory, disks, and network at the left, and your apps at
+the right. The details of an app open in the same place as the list, so the graphs
+stay in view.
+
+Press `d` for the compact view. This helps when your phone shows only the left
+part of a terminal that was sized for a bigger screen, such as a shared tmux
+session.
 
 ### Close what you forgot about
 
@@ -105,6 +118,9 @@ A CPU figure of 100% is one full core, so an app can go above it. The memory of
 an app counts what its processes share only once on Linux. On macOS, it adds up
 the figures that Activity Monitor shows. For processes of other users, such as
 `WindowServer`, those figures are up to 10 seconds old.
+
+Network figures leave out containers and VPNs, because their traffic also goes
+through a real network card. Disks leave out network drives.
 
 ## Building from source
 

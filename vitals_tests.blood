@@ -47,6 +47,7 @@ test "cpu lines count idle and iowait as not busy" {
 test "memory reads the lines it needs" {
     let m = parse_memory("MemTotal: 1000 kB\nMemFree: 1 kB\nMemAvailable: 400 kB\nSwapTotal: 50 kB\nSwapFree: 20 kB\n")
     assert m.used_kb() == 600 && m.swap_used_kb() == 30
+    assert parse_memory("Buffers: 1 kB\nCached: 20 kB\nSwapCached: 5 kB\nSReclaimable: 300 kB\n").cached_kb == 321
 }
 
 test "app names use the program when the kernel's name is cut off" {
@@ -87,6 +88,7 @@ test "the heaviest app, its CPU and its memory show at every phone size" {
     for cols in [24u16, 30, 36, 40, 45, 60, 100] {
         for rows in [5u16, 8, 11, 12, 15, 16, 20, 40] {
             let s = sample_state()
+            s.compact = true
             let app = tui.TestApp.new<Msg>(cols, rows)
             app.draw { mut v => draw(mut s, mut v) }
             assert app.contains("node")
@@ -152,6 +154,7 @@ test "control characters in a process name never reach the terminal" {
 test "short commands keep the program and its arguments" {
     assert short_command("/usr/bin/node /srv/x.js", "node") == "node /srv/x.js"
     assert short_command("[kthreadd]", "kthreadd") == "[kthreadd]"
+    assert short_command("[kworker/3:1H-kblockd]", "kworker/3:1H-kblockd") == "[kworker/3:1H-kblockd]"
     assert short_command("", "") == ""
     let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     assert short_command("$chrome --flag", chrome) == "Google Chrome --flag"
@@ -171,8 +174,9 @@ test "tapping either back button returns to the list" {
     }
 }
 
-test "figures stay on the left of a very wide terminal" {
+test "figures stay on the left of a very wide terminal in the compact view" {
     let s = sample_state()
+    s.compact = true
     let app = tui.TestApp.new<Msg>(217, 40)
     app.draw { mut v => draw(mut s, mut v) }
     let seen = false
@@ -282,6 +286,7 @@ test "tapping the same spot twice never confirms a stop" {
             for tap in 0..cols * 2 {
                 let x = tap % cols
                 let s = sample_state()
+                s.compact = true
                 s.update(.Open(0))
                 if tap >= cols {
                     s.update(.AskStop)

@@ -14,6 +14,8 @@ pub struct Memory {
     pub available_kb: u64 = 0
     pub swap_total_kb: u64 = 0
     pub swap_free_kb: u64 = 0
+    /// Files that the system keeps in memory. It gives this up when a program needs it.
+    pub cached_kb: u64 = 0
 }
 
 pub fn Memory.used_kb(m: Memory) -> u64 { m.total_kb.saturating_sub(m.available_kb) }
@@ -68,6 +70,7 @@ pub fn parse_memory(text: str) -> Memory {
         if words[0] == "MemAvailable:" { m.available_kb = kb }
         if words[0] == "SwapTotal:" { m.swap_total_kb = kb }
         if words[0] == "SwapFree:" { m.swap_free_kb = kb }
+        if words[0] == "Buffers:" || words[0] == "Cached:" || words[0] == "SReclaimable:" { m.cached_kb += kb }
     }
     m
 }
@@ -150,6 +153,8 @@ pub fn app_name(comm: str, args: Vec<str>) -> str {
 /// `command` without the directory of its program: `/usr/bin/node x.js` becomes `node x.js`.
 /// macOS gives the program's whole path as `comm`, which matters because it can contain spaces.
 pub fn short_command(command: str, comm: str) -> str {
+    // A kernel thread has a name in brackets, such as `[kworker/3:1H]`, and no program.
+    if command.starts_with("[") { return command.clone() }
     let end = if comm.contains("/") && command.starts_with(comm) { comm.len() } else { command.find(" ") ?? command.len() }
     let path = command[0..end].clone()
     "${base_name(path)}${command[end..command.len()]}"

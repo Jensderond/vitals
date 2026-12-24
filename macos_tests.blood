@@ -68,7 +68,7 @@ test "sysctl gives memory, swap, load and boot time" {
     let m = parse_sysctl_memory(SYSCTL)
     assert m.total_kb == 16_777_216
     assert m.swap_total_kb == 2_097_152 && m.swap_free_kb == 1_048_320
-    assert parse_load(SYSCTL) == "1.52"
+    assert parse_load(SYSCTL) == "1.52 2.01 2.20"
     assert parse_boot_time(SYSCTL) == 1_700_000_000
     assert parse_load("") == "" && parse_boot_time("") == 0
 }
@@ -85,8 +85,8 @@ test "used memory is app, wired and compressed memory" {
         Anonymous pages:                         200000.
         Pages occupied by compressor:             30000.
         """
-    assert parse_vm_stat(text) == 275_000 * 16
-    assert parse_vm_stat("") == 0
+    assert parse_vm_stat(text) == VmPages { used_kb: 275_000 * 16, cached_kb: 105_000 * 16 }
+    assert parse_vm_stat("") == VmPages { used_kb: 0, cached_kb: 0 }
 }
 
 test "core ticks add up to the first entry" {
@@ -103,6 +103,8 @@ test "a live reading makes sense on this machine" {
         assert s.problem() is .None
         assert s.ready && s.cpu <= 1000 && s.cores.len() > 0
         assert s.memory.used_kb() > 0 && s.memory.used_kb() < s.memory.total_kb
+        assert s.memory.cached_kb > 0 && s.memory.cached_kb < s.memory.total_kb
+        assert std.text.split_whitespace(s.load).len() == 3
         assert s.uptime > 0 && s.load.len() > 0 && s.host.len() > 0
         let own = std.sys.Process.pid().to_u64()
         let found = false

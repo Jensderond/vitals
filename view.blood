@@ -5,6 +5,7 @@ namespace vitals
 pub enum Msg {
     SortBy { sort: Sort }
     ToggleGroup
+    ToggleDashboard
     Open { row: u64 }
     OpenProcess { pid: u64 }
     AskStop
@@ -40,6 +41,10 @@ pub struct State {
     pub notice: str = ""
     /// How many list rows fitted in the last frame, for paging.
     pub page: u64 = 1
+    /// Whether the user chose the small layout on a screen with room for the dashboard.
+    pub compact: bool = false
+    /// Whether the last frame had room for the dashboard.
+    priv has_room: bool = false
 }
 
 /// Rebuilds the list after a new sample or a change of order or grouping.
@@ -138,6 +143,7 @@ pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
             s.selected_key = ""
             s.refresh()
         }
+        .ToggleDashboard => { s.compact = !s.compact }
         .Open(row) => {
             if row < s.rows.len() {
                 s.select(row)
@@ -205,6 +211,7 @@ pub fn State.on_event(mut s: State, ev: terminal.Event) -> tui.Action {
     if code == 'c' { return s.update(.SortBy(.Cpu)) }
     if code == 'm' { return s.update(.SortBy(.Mem)) }
     if code == 'a' { return s.update(.SortBy(.Age)) }
+    if code == 'd' && s.has_room { return s.update(.ToggleDashboard) }
     if in_detail {
         if code == 'x' { return s.update(.AskStop) }
         let members = s.members()
@@ -225,82 +232,99 @@ const ONE_LINE: tui.Box = tui.Box { width: .Fill, height: .Fixed(1), gap: 1 }
 /// The overview and the list stop here on a wider terminal, so the figures stay near their names.
 /// A phone can also show only the left part of a terminal that was sized for a bigger screen.
 priv const MAX_WIDTH: u16 = 80
-priv const CAPPED_LINE: tui.Box = tui.Box { max_width: MAX_WIDTH, ..ONE_LINE }
+
+/// The part of the screen that the list or the details can use.
+@derive(Copy)
+pub struct Area {
+    pub cols: u16
+    pub rows: u16
+    pub max_width: u16 = MAX_WIDTH
+    /// Whether this is a panel of the dashboard, which already shows the system around it.
+    pub in_dashboard: bool = false
+}
+
+pub fn Area.line(a: Area) -> tui.Box { tui.Box { max_width: a.max_width, ..ONE_LINE } }
 
 /// From this many rows on there is room for spacing and a big back button.
 priv const ROOMY_ROWS: u16 = 18
 
-/// Green, yellow or red for a load in permille.
-priv fn load_ink(theme: tui.Theme, permille: u64) -> tui.Color {
-    if permille >= 850 { theme.danger.foreground } else if permille >= 600 { theme.warn.foreground } else { theme.ok.foreground }
-}
-
 /// `CPU ██████░░░░  45%`
-priv fn meter(mut v: tui.View<Msg>, label: str, load: u64, value: str) {
-    let theme = v.theme()
-    v.row(CAPPED_LINE) { mut v =>
+priv fn meter(mut v: tui.View<Msg>, area: Area, ramp: Ramp, label: str, load: u64, value: str) {
+    let width = std.num.min(area.cols, area.max_width).to_u64().saturating_sub(value.len() + 5)
+    v.row(area.line()) { mut v =>
         v.text(label, .{ bold: true, width: .Fixed(3) })
-        v.progress(.{ permille: std.num.min(load, 1000).to_u16(), foreground: load_ink(theme, load) })
+        draw_bar(mut v, ramp, load, width)
         v.text(value)
     }
 }
 
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        if s.detail is .Some(key) {
-            let key = key.clone()
-            draw_detail(mut s, mut v, key)
-        } else {
-            draw_list(mut s, mut v)
-        }
+    s.has_room = fits_dashboard(v.cols, v.rows)
+    if s.shows_dashboard(v.cols, v.rows) { draw_dashboard(mut s, mut v) } else {
+        let area = Area { cols: v.cols, rows: v.rows }
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v => draw_main(mut s, mut v, area) }
+    }
+}
+
+/// Draws the details when they are open, and the list otherwise.
+pub fn draw_main(mut s: State, mut v: tui.View<Msg>, area: Area) {
+    if s.detail is .Some(key) {
+        let key = key.clone()
+        draw_detail(mut s, mut v, area, key)
+    } else {
+        draw_list(mut s, mut v, area)
     }
 }
 
 /// Draws the overview and returns how many lines it took. A short screen, such as a phone with its
 /// keyboard open, gets one line so that the list keeps the rest.
-priv fn draw_overview(s: State, mut v: tui.View<Msg>) -> u64 {
+priv fn draw_overview(s: State, mut v: tui.View<Msg>, area: Area) -> u64 {
     let theme = v.theme()
     let m = s.sampler.memory
     let mem_load = permille(m.used_kb(), m.total_kb)
     let cpu_text = if s.sampler.ready { fmt_percent(s.sampler.cpu) } else { "..." }
-    if v.rows < 12 {
-        v.row(CAPPED_LINE) { mut v =>
+    if area.rows < 12 {
+        v.row(area.line()) { mut v =>
             v.text("CPU", .{ bold: true })
-            v.text(cpu_text, .{ foreground: load_ink(theme, s.sampler.cpu) })
+            v.text(cpu_text, .{ foreground: Ramp.Load.at(theme, s.sampler.cpu) })
             v.text("MEM", .{ bold: true })
-            v.text("${fmt_kb(m.used_kb())}/${fmt_kb(m.total_kb)}", .{ foreground: load_ink(theme, mem_load) })
+            v.text("${fmt_kb(m.used_kb())}/${fmt_kb(m.total_kb)}", .{ foreground: Ramp.Memory.at(theme, mem_load) })
         }
         return 1
     }
     let used: u64 = 2
-    if v.rows >= 16 {
-        v.row(CAPPED_LINE) { mut v =>
+    if area.rows >= 16 {
+        v.row(area.line()) { mut v =>
             v.text_untrusted(s.sampler.host, .{ bold: true, width: .Fill })
-            v.text("up ${fmt_uptime(s.sampler.uptime)}  load ${s.sampler.load}", .{ dim: true })
+            v.text("up ${fmt_uptime(s.sampler.uptime)}  load ${first_word(s.sampler.load)}", .{ dim: true })
         }
         used += 1
     }
-    meter(mut v, "CPU", s.sampler.cpu, cpu_text)
+    meter(mut v, area, .Load, "CPU", s.sampler.cpu, cpu_text)
     if s.sampler.cores.len() > 1 {
-        v.row(CAPPED_LINE) { mut v =>
+        v.row(area.line()) { mut v =>
             v.text("", .{ width: .Fixed(3) })
-            v.text(core_blocks(s.sampler.cores, std.num.min(v.cols, MAX_WIDTH).to_u64().saturating_sub(12)), .{ foreground: load_ink(theme, s.sampler.cpu), width: .Fill })
+            draw_core_blocks(mut v, s.sampler.cores, std.num.min(area.cols, area.max_width).to_u64().saturating_sub(12), .{ width: .Fill })
             v.text("${s.sampler.cores.len()} cores", .{ dim: true })
         }
         used += 1
     }
-    meter(mut v, "MEM", mem_load, "${fmt_kb(m.used_kb())}/${fmt_kb(m.total_kb)}")
-    if v.rows >= 16 && m.swap_used_kb() > 0 {
-        meter(mut v, "SWP", permille(m.swap_used_kb(), m.swap_total_kb), "${fmt_kb(m.swap_used_kb())}/${fmt_kb(m.swap_total_kb)}")
+    meter(mut v, area, .Memory, "MEM", mem_load, "${fmt_kb(m.used_kb())}/${fmt_kb(m.total_kb)}")
+    if area.rows >= 16 && m.swap_used_kb() > 0 {
+        meter(mut v, area, .Swap, "SWP", permille(m.swap_used_kb(), m.swap_total_kb), "${fmt_kb(m.swap_used_kb())}/${fmt_kb(m.swap_total_kb)}")
         used += 1
     }
     used
 }
 
+/// The color for the memory of one app. An app that has a tenth of all memory is a big one.
+priv fn mem_ink(theme: tui.Theme, kb: u64, total_kb: u64) -> tui.Color { Ramp.Memory.at(theme, permille(kb, total_kb) * 10) }
+
 /// A column title that sorts by its column when tapped.
 priv fn column_title(mut v: tui.View<Msg>, title: str, width: u16, sort: Sort, active: bool) {
     let label = if active { "$title▾" } else { "$title " }
-    v.text(label, .{ width: .Fixed(width), align: .End, bold: active, dim: !active })
+    let theme = v.theme()
+    v.text(label, .{ width: .Fixed(width), align: .End, bold: active, dim: !active, foreground: if active { accent(theme) } else { tui.Color {} } })
     v.on_click(.SortBy(sort))
 }
 
@@ -311,15 +335,19 @@ priv const AGE_WIDTH: u16 = 6
 /// From this many columns on, the list has room for the age next to CPU and memory. Below that, the
 /// age takes the place of the CPU when the list is sorted by it.
 priv const THREE_FIGURES: u16 = 50
+priv const THREADS_WIDTH: u16 = 5
+/// From this many columns on, a list in the dashboard also has the command and the threads.
+priv const WITH_COMMAND: u16 = 70
 /// The bottom line of the list with all its keys is this wide.
 priv const NARROW: u16 = 32
 
-priv fn draw_list(mut s: State, mut v: tui.View<Msg>) {
+priv fn draw_list(mut s: State, mut v: tui.View<Msg>, area: Area) {
     let theme = v.theme()
-    let has_footer = v.rows >= 12
+    let has_footer = area.rows >= 12
     let has_notice = has_footer && s.notice.len() > 0
-    let used = draw_overview(s, mut v) + 1 + (if has_footer { 1 } else { 0 }) + (if has_notice { 1 } else { 0 })
-    let page = std.num.max(v.rows.to_u64().saturating_sub(used), 1)
+    let overview = if area.in_dashboard { 0 } else { draw_overview(s, mut v, area) }
+    let used = overview + 1 + (if has_footer { 1 } else { 0 }) + (if has_notice { 1 } else { 0 })
+    let page = std.num.max(area.rows.to_u64().saturating_sub(used), 1)
     s.page = page
     // Keep the selection on screen, and don't leave empty lines below a list that could fill them.
     if s.selected < s.top { s.top = s.selected }
@@ -327,12 +355,18 @@ priv fn draw_list(mut s: State, mut v: tui.View<Msg>) {
     s.top = std.num.min(s.top, s.rows.len().saturating_sub(page))
 
     let by_age = s.sort == .Age
-    let show_cpu = !by_age || v.cols >= THREE_FIGURES
-    let show_age = by_age || v.cols >= THREE_FIGURES
-    v.row(CAPPED_LINE) { mut v =>
+    let show_cpu = !by_age || area.cols >= THREE_FIGURES
+    let show_age = by_age || area.cols >= THREE_FIGURES
+    let show_command = area.in_dashboard && area.cols >= WITH_COMMAND
+    // macOS doesn't tell how many threads a process has.
+    let show_threads = show_command && s.rows.len() > 0 && s.rows[0].threads > 0
+    let name_width: tui.Sizing = if show_command { .Fixed(std.num.clamp(area.cols / 4, 18, 32)) } else { .Fill }
+    v.row(area.line()) { mut v =>
         let title = if s.grouped { if by_age { "YOUR APPS" } else { "APP" } } else if by_age { "YOUR PROCESSES" } else { "PROCESS" }
-        v.text(title, .{ dim: true, width: .Fill })
+        v.text(title, .{ dim: true, width: name_width })
         v.on_click(.ToggleGroup)
+        if show_command { v.text("COMMAND", .{ dim: true, width: .Fill }) }
+        if show_threads { v.text("THR", .{ dim: true, width: .Fixed(THREADS_WIDTH), align: .End }) }
         if show_cpu { column_title(mut v, "CPU", CPU_WIDTH, .Cpu, s.sort == .Cpu) }
         column_title(mut v, "MEM", MEM_WIDTH, .Mem, s.sort == .Mem)
         if show_age { column_title(mut v, "AGE", AGE_WIDTH, .Age, by_age) }
@@ -340,36 +374,48 @@ priv fn draw_list(mut s: State, mut v: tui.View<Msg>) {
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         for i in s.top..std.num.min(s.top + page, s.rows.len()) {
             let background = if i == s.selected { theme.selected } else { tui.Color {} }
-            v.row(.{ background, ..CAPPED_LINE }) { mut v =>
-                v.row(.{ clip: true, ..ONE_LINE }) { mut v =>
+            v.row(.{ background, ..area.line() }) { mut v =>
+                v.row(.{ clip: true, width: name_width, ..ONE_LINE }) { mut v =>
                     // PIDs line up at the right, but a process count belongs next to its app.
                     v.text_untrusted(s.rows[i].name, .{ bold: i == s.selected, width: if s.grouped { .Hug } else { .Fill } })
                     if s.grouped && s.rows[i].count > 1 { v.text("x${s.rows[i].count}", .{ dim: true }) }
                     if !s.grouped { v.text(s.rows[i].key, .{ dim: true }) }
                 }
+                if show_command { v.text_untrusted(s.rows[i].command, .{ width: .Fill, dim: true }) }
+                if show_threads { v.text("${s.rows[i].threads}", .{ width: .Fixed(THREADS_WIDTH), align: .End, dim: true }) }
                 let cpu = if s.sampler.ready { fmt_percent(s.rows[i].cpu) } else { "..." }
-                if show_cpu { v.text(cpu, .{ width: .Fixed(CPU_WIDTH), align: .End, dim: s.rows[i].cpu < 5 }) }
-                v.text(fmt_kb(s.rows[i].mem_kb), .{ width: .Fixed(MEM_WIDTH), align: .End })
+                // What rounds to 0% stays in the background.
+                let idle = s.rows[i].cpu < 5
+                if show_cpu { v.text(cpu, .{ width: .Fixed(CPU_WIDTH), align: .End, dim: idle, foreground: if idle { tui.Color {} } else { Ramp.Load.at(theme, s.rows[i].cpu) } }) }
+                v.text(fmt_kb(s.rows[i].mem_kb), .{ width: .Fixed(MEM_WIDTH), align: .End, foreground: mem_ink(theme, s.rows[i].mem_kb, s.sampler.memory.total_kb) })
                 if show_age { v.text(fmt_age(s.rows[i].age), .{ width: .Fixed(AGE_WIDTH), align: .End }) }
             }
             v.on_click(.Open(i))
         }
     }
-    if has_notice { v.text(s.notice, .{ width: .Fill, foreground: theme.accent.foreground }) }
+    if has_notice { v.text(s.notice, .{ width: .Fill, foreground: accent(theme) }) }
     if has_footer {
-        v.row(CAPPED_LINE) { mut v =>
-            hint(mut v, "c", "cpu", .SortBy(.Cpu))
-            hint(mut v, "m", "mem", .SortBy(.Mem))
-            hint(mut v, "a", "age", .SortBy(.Age))
-            hint(mut v, "g", if s.grouped { "split" } else { "group" }, .ToggleGroup)
-            hint(mut v, "q", "quit", .Quit)
+        v.row(area.line()) { mut v =>
+            hint(mut v, area, "c", "cpu", .SortBy(.Cpu))
+            hint(mut v, area, "m", "mem", .SortBy(.Mem))
+            hint(mut v, area, "a", "age", .SortBy(.Age))
+            hint(mut v, area, "g", if s.grouped { "split" } else { "group" }, .ToggleGroup)
+            if s.has_room { hint(mut v, area, "d", if s.compact { "dashboard" } else { "compact" }, .ToggleDashboard) }
+            hint(mut v, area, "q", "quit", .Quit)
         }
     }
 }
 
 /// `c:cpu`, which also works as a button. A very narrow screen has room for the word only.
-priv fn hint(mut v: tui.View<Msg>, key: str, label: str, msg: Msg) {
-    v.text(if v.cols < NARROW { label.clone() } else { "$key:$label" }, .{ dim: true })
+priv fn hint(mut v: tui.View<Msg>, area: Area, key: str, label: str, msg: Msg) {
+    let theme = v.theme()
+    v.rich { mut v =>
+        if area.cols >= NARROW {
+            v.span(key, .{ foreground: accent(theme), bold: true })
+            v.span(":", .{ dim: true })
+        }
+        v.span(label, .{ dim: true })
+    }
     v.on_click(msg)
 }
 
@@ -378,46 +424,46 @@ priv fn hint(mut v: tui.View<Msg>, key: str, label: str, msg: Msg) {
 priv fn back_bar(mut v: tui.View<Msg>, title: str) {
     let theme = v.theme()
     v.row(ONE_LINE) { mut v =>
-        v.text(" ← Back ", .{ foreground: theme.accent.foreground, bold: true, reverse: true })
+        v.text(" ← Back ", .{ foreground: accent(theme), bold: true, reverse: true })
         v.text_untrusted(title, .{ bold: true, width: .Fill })
     }
     v.on_click(.Back)
 }
 
 /// A bigger back button in reach of a thumb, for screens with room to spare.
-priv fn back_button(mut v: tui.View<Msg>) {
+priv fn back_button(mut v: tui.View<Msg>, area: Area) {
     let theme = v.theme()
-    v.col(tui.Box { width: .Fill, height: .Fixed(3), max_width: MAX_WIDTH, border: .Rounded, border_color: theme.accent.foreground }) { mut v =>
-        v.text("← Back to list", .{ width: .Fill, align: .Center, bold: true, foreground: theme.accent.foreground })
+    v.col(tui.Box { width: .Fill, height: .Fixed(3), max_width: area.max_width, border: .Rounded, border_color: accent(theme) }) { mut v =>
+        v.text("← Back to list", .{ width: .Fill, align: .Center, bold: true, foreground: accent(theme) })
     }
     v.on_click(.Back)
 }
 
-priv fn draw_detail(mut s: State, mut v: tui.View<Msg>, key: str) {
+priv fn draw_detail(mut s: State, mut v: tui.View<Msg>, area: Area, key: str) {
     let members = s.members()
     let open = s.open_process()
     let title = if open is .Some(i) { s.sampler.procs[i].name.clone() } else if members.len() > 0 { s.sampler.procs[members[0]].name.clone() } else if s.grouped { key.clone() } else { "PID $key" }
-    let roomy = v.rows >= ROOMY_ROWS
+    let roomy = area.rows >= ROOMY_ROWS
     back_bar(mut v, title)
     if roomy { blank(mut v) }
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         if open is .Some(i) {
-            draw_totals(s, mut v, [i].to_vec())
-            draw_process(mut s, mut v, i)
+            draw_totals(s, mut v, area, [i].to_vec())
+            draw_process(mut s, mut v, area, i)
         } else if members.len() == 0 || s.detail_pid > 0 {
             v.text(if s.stop is .Sent { .. } { "Stopped." } else { "No longer running." })
         } else {
-            let used = 1 + (if roomy { 4 } else { 0 }) + draw_totals(s, mut v, members)
-            let left = v.rows.to_u64().saturating_sub(used)
-            draw_processes(mut s, mut v, members, left)
+            let used = 1 + (if roomy { 4 } else { 0 }) + draw_totals(s, mut v, area, members)
+            let left = area.rows.to_u64().saturating_sub(used)
+            draw_processes(mut s, mut v, area, members, left)
         }
     }
-    if open is .Some(i) { draw_stop(s, mut v, i, roomy) } else if roomy { back_button(mut v) }
+    if open is .Some(i) { draw_stop(s, mut v, area, i, roomy) } else if roomy { back_button(mut v, area) }
 }
 
 /// The bottom of the details of one process, with the buttons to stop it. The button that confirms
 /// is never where the button before it was, so tapping twice by accident stops nothing.
-priv fn draw_stop(s: State, mut v: tui.View<Msg>, i: u64, roomy: bool) {
+priv fn draw_stop(s: State, mut v: tui.View<Msg>, area: Area, i: u64, roomy: bool) {
     let theme = v.theme()
     let danger = theme.danger.foreground
     let name = s.sampler.procs[i].name.clone()
@@ -425,15 +471,15 @@ priv fn draw_stop(s: State, mut v: tui.View<Msg>, i: u64, roomy: bool) {
         let question = if force { "Force $name to stop? Unsaved work is lost." } else { "Stop $name?" }
         v.text_untrusted(question, .{ width: .Fill, bold: true })
         if roomy {
-            v.row(tui.Box { width: .Fill, height: .Fixed(3), max_width: MAX_WIDTH, gap: 1 }) { mut v =>
+            v.row(tui.Box { width: .Fill, height: .Fixed(3), max_width: area.max_width, gap: 1 }) { mut v =>
                 big_button(mut v, "y: Stop it", danger, .ConfirmStop)
-                big_button(mut v, "n: Cancel", theme.accent.foreground, .CancelStop)
+                big_button(mut v, "n: Cancel", accent(theme), .CancelStop)
             }
         } else {
-            v.row(CAPPED_LINE) { mut v =>
+            v.row(area.line()) { mut v =>
                 // As wide as `x:force stop`, which was in this place.
-                hint(mut v, "n", "don't stop", .CancelStop)
-                hint(mut v, "y", "stop it", .ConfirmStop)
+                hint(mut v, area, "n", "don't stop", .CancelStop)
+                hint(mut v, area, "y", "stop it", .ConfirmStop)
             }
         }
         return
@@ -447,12 +493,12 @@ priv fn draw_stop(s: State, mut v: tui.View<Msg>, i: u64, roomy: bool) {
     }
     if status.len() > 0 { v.text(status, .{ width: .Fill, bold: true }) }
     if roomy {
-        v.row(tui.Box { width: .Fill, height: .Fixed(3), max_width: MAX_WIDTH, gap: 1 }) { mut v =>
-            big_button(mut v, "← Back", theme.accent.foreground, .Back)
+        v.row(tui.Box { width: .Fill, height: .Fixed(3), max_width: area.max_width, gap: 1 }) { mut v =>
+            big_button(mut v, "← Back", accent(theme), .Back)
             big_button(mut v, label, danger, .AskStop)
         }
     } else {
-        v.row(CAPPED_LINE) { mut v => hint(mut v, "x", if ignored { "force stop" } else { "stop" }, .AskStop) }
+        v.row(area.line()) { mut v => hint(mut v, area, "x", if ignored { "force stop" } else { "stop" }, .AskStop) }
     }
 }
 
@@ -466,7 +512,7 @@ priv fn big_button(mut v: tui.View<Msg>, label: str, ink: tui.Color, msg: Msg) {
 priv fn blank(mut v: tui.View<Msg>) { v.text("", .{ height: .Fixed(1) }) }
 
 /// Draws what the app uses in total and returns how many lines it took.
-priv fn draw_totals(s: State, mut v: tui.View<Msg>, members: Vec<u64>) -> u64 {
+priv fn draw_totals(s: State, mut v: tui.View<Msg>, area: Area, members: Vec<u64>) -> u64 {
     let cpu: u64 = 0
     for i in members { cpu += s.sampler.procs[i].cpu }
     // As in `build_rows`, memory that the processes share counts once.
@@ -479,7 +525,7 @@ priv fn draw_totals(s: State, mut v: tui.View<Msg>, members: Vec<u64>) -> u64 {
     mem_kb += shared_kb
     let cores = std.num.max(s.sampler.cores.len(), 1)
     let count = if members.len() == 1 { "1 process" } else { "${members.len()} processes" }
-    if v.rows < 12 {
+    if area.rows < 12 {
         v.row(ONE_LINE) { mut v =>
             v.text("CPU", .{ bold: true })
             v.text(if s.sampler.ready { fmt_percent(cpu) } else { "..." })
@@ -489,28 +535,28 @@ priv fn draw_totals(s: State, mut v: tui.View<Msg>, members: Vec<u64>) -> u64 {
         }
         return 1
     }
-    meter(mut v, "CPU", cpu / cores, if s.sampler.ready { "${fmt_cores(cpu)} of $cores cores" } else { "..." })
+    meter(mut v, area, .Load, "CPU", cpu / cores, if s.sampler.ready { "${fmt_cores(cpu)} of $cores cores" } else { "..." })
     let mem_load = permille(mem_kb, s.sampler.memory.total_kb)
-    meter(mut v, "MEM", mem_load, "${fmt_kb(mem_kb)} (${fmt_percent(mem_load)})")
+    meter(mut v, area, .Memory, "MEM", mem_load, "${fmt_kb(mem_kb)} (${fmt_percent(mem_load)})")
     2
 }
 
 /// The details of an app with one process.
-priv fn draw_process(mut s: State, mut v: tui.View<Msg>, i: u64) {
-    if v.rows < 12 {
+priv fn draw_process(mut s: State, mut v: tui.View<Msg>, area: Area, i: u64) {
+    if area.rows < 12 {
         v.text("PID ${s.sampler.procs[i].pid}, ${fmt_age(s.sampler.procs[i].age)} old, ${state_name(s.sampler.procs[i].state)}", .{ dim: true })
     } else {
-        if v.rows >= ROOMY_ROWS { blank(mut v) }
+        if area.rows >= ROOMY_ROWS { blank(mut v) }
         field(mut v, "PID", "${s.sampler.procs[i].pid}")
         let age = s.sampler.procs[i].age
         field(mut v, "Started", "${if age < 60 { fmt_age(age) } else { fmt_uptime(age) }} ago")
         field(mut v, "State", state_name(s.sampler.procs[i].state))
         if s.sampler.procs[i].threads > 0 { field(mut v, "Threads", "${s.sampler.procs[i].threads}") }
-        if v.rows >= ROOMY_ROWS { blank(mut v) }
+        if area.rows >= ROOMY_ROWS { blank(mut v) }
         v.text("Command", .{ dim: true })
     }
     // A command can be longer than the screen, so it scrolls.
-    let lines = s.sampler.procs[i].command.len() / std.num.max(v.cols.to_u64(), 1)
+    let lines = s.sampler.procs[i].command.len() / std.num.max(area.cols.to_u64(), 1)
     s.detail_top = std.num.min(s.detail_top, lines)
     s.page = 3
     v.scroll("command", tui.Scroll { width: .Fill, height: .Fill, offset_y: s.detail_top.to_u32(), scrollbar: false }) { mut v =>
@@ -527,11 +573,11 @@ priv fn field(mut v: tui.View<Msg>, label: str, value: str) {
 
 /// The processes of one app, to scroll through and choose from, in `left` lines. The figures come first: on a phone the terminal can be
 /// wider than what shows, and then the right side is out of sight.
-priv fn draw_processes(mut s: State, mut v: tui.View<Msg>, members: Vec<u64>, left: u64) {
+priv fn draw_processes(mut s: State, mut v: tui.View<Msg>, area: Area, members: Vec<u64>, left: u64) {
     let theme = v.theme()
     // A narrow screen gives the command a line of its own.
-    let wide = v.cols >= 80
-    let spaced = v.rows >= ROOMY_ROWS
+    let wide = area.cols >= 80
+    let spaced = area.rows >= ROOMY_ROWS
     let lines = left.saturating_sub(if spaced { 2 } else { 1 })
     let page = std.num.max(if wide { lines } else { lines / 2 }, 1)
     s.page = page
@@ -555,8 +601,8 @@ priv fn draw_processes(mut s: State, mut v: tui.View<Msg>, members: Vec<u64>, le
         let line = tui.Box { background: if at == selected { theme.selected } else { tui.Color {} }, ..ONE_LINE }
         let msg = Msg.OpenProcess { pid: s.sampler.procs[i].pid }
         v.row(line) { mut v =>
-            v.text(if s.sampler.ready { fmt_percent(s.sampler.procs[i].cpu) } else { "..." }, .{ width: .Fixed(CPU_WIDTH), align: .End, bold: true })
-            v.text(fmt_kb(s.sampler.procs[i].mem_kb), .{ width: .Fixed(MEM_WIDTH), align: .End, bold: true })
+            v.text(if s.sampler.ready { fmt_percent(s.sampler.procs[i].cpu) } else { "..." }, .{ width: .Fixed(CPU_WIDTH), align: .End, bold: true, foreground: Ramp.Load.at(theme, s.sampler.procs[i].cpu) })
+            v.text(fmt_kb(s.sampler.procs[i].mem_kb), .{ width: .Fixed(MEM_WIDTH), align: .End, bold: true, foreground: mem_ink(theme, s.sampler.procs[i].mem_kb, s.sampler.memory.total_kb) })
             v.text("${s.sampler.procs[i].pid}", .{ width: .Fixed(PID_WIDTH) })
             v.text(fmt_age(s.sampler.procs[i].age), .{ width: .Fixed(AGE_WIDTH), align: .End })
             if wide {

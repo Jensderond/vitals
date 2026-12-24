@@ -28,6 +28,13 @@ pub fn first_word(text: str) -> str {
     if words.len() > 0 { words[0].clone() } else { "" }
 }
 
+/// The `count` words of `text` from word `first` on, or `""` when there are fewer.
+pub fn words_from(text: str, first: u64, count: u64) -> str {
+    let words = std.text.split_whitespace(text)
+    if words.len() < first + count { return "" }
+    std.text.join([words[i].clone() for i in first..first + count], " ")
+}
+
 pub fn read_linux() -> Reading needs { std.sys.Fs } {
     let ticks = parse_cpu(read_or_empty("/proc/stat"))
     let uptime = first_word(read_or_empty("/proc/uptime"))
@@ -48,7 +55,7 @@ pub fn read_linux() -> Reading needs { std.sys.Fs } {
     }
     Reading {
         memory: parse_memory(read_or_empty("/proc/meminfo")),
-        load: first_word(read_or_empty("/proc/loadavg")),
+        load: words_from(read_or_empty("/proc/loadavg"), 0, 3),
         uptime: uptime_seconds,
         host: first_word(read_or_empty("/proc/sys/kernel/hostname")),
         // Processes and cores count the same ticks, and all cores together count one per core.

@@ -61,10 +61,21 @@ pub struct Sampler {
     pub cpu: u64 = 0
     pub cores: Vec<u64> = []
     pub memory: Memory = Memory {}
+    /// The load of the last 1, 5 and 15 minutes.
     pub load: str = ""
     pub uptime: u64 = 0
     pub host: str = ""
     pub procs: Vec<Proc> = []
+    /// Permille of all cores and of all memory for each sample, the newest last.
+    pub cpu_history: Vec<u64> = []
+    pub mem_history: Vec<u64> = []
+    pub traffic: Traffic = Traffic {}
+    /// Bytes per second for each sample, the newest last.
+    pub down_history: Vec<u64> = []
+    pub up_history: Vec<u64> = []
+    pub disks: Vec<Disk> = []
+    priv traffic_at: u64 = 0
+    priv disks_at: u64 = 0
     priv ticks: Vec<CpuTicks> = []
     priv clock: u64 = 0
     priv mach: MachPorts = MachPorts {}
@@ -147,6 +158,43 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
     s.uptime = r.uptime
     s.host = r.host.clone()
     s.ready = had_previous
+    if had_previous { add_sample(mut s.cpu_history, s.cpu) }
+    add_sample(mut s.mem_history, permille(s.memory.used_kb(), s.memory.total_kb))
+}
+
+/// How many samples a graph can go back. It draws two in each column, so this fills a wide screen.
+priv const HISTORY: u64 = 600
+/// Disks fill up slowly, so there is no need to run `df` for every sample.
+priv const DISKS_NS: u64 = 30_000_000_000
+/// A rate over less time than this says little.
+priv const MIN_RATE_MS: u64 = 200
+
+pub fn add_sample(mut history: Vec<u64>, value: u64) {
+    if history.len() >= HISTORY { history = history.slice(history.len() + 1 - HISTORY, history.len()) }
+    history.push(value)
+}
+
+/// Bytes per second. A card that was unplugged takes its count with it, which gives 0.
+pub fn rate(before: u64, after: u64, elapsed_ms: u64) -> u64 {
+    if elapsed_ms == 0 { 0 } else { after.saturating_sub(before) * 1000 / elapsed_ms }
+}
+
+/// Reads the disks and the network, for the dashboard only. `now` is in nanoseconds.
+pub fn Sampler.sample_devices(mut s: Sampler, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    let elapsed_ms = now.saturating_sub(s.traffic_at) / 1_000_000
+    if s.traffic_at == 0 || elapsed_ms >= MIN_RATE_MS {
+        let traffic = read_traffic()
+        if s.traffic_at > 0 {
+            add_sample(mut s.down_history, rate(s.traffic.received, traffic.received, elapsed_ms))
+            add_sample(mut s.up_history, rate(s.traffic.sent, traffic.sent, elapsed_ms))
+        }
+        s.traffic = traffic
+        s.traffic_at = now
+    }
+    if s.disks_at == 0 || now.saturating_sub(s.disks_at) >= DISKS_NS {
+        s.disks = read_disks()
+        s.disks_at = now
+    }
 }
 
 priv fn usage(before: CpuTicks, after: CpuTicks) -> u64 {
@@ -166,6 +214,10 @@ pub struct Row {
     priv shared_kb: u64
     /// The age of its oldest process.
     pub age: u64
+    /// 0 when the system doesn't tell.
+    pub threads: u64
+    /// What its oldest process runs, which is the one that started the others.
+    pub command: str
 }
 
 /// The key of the row that `p` belongs to.
@@ -190,10 +242,14 @@ pub fn build_rows(procs: Vec<Proc>, grouped: bool, sort: Sort) -> Vec<Row> {
             rows[i].cpu += p.cpu
             rows[i].mem_kb += own_kb
             rows[i].shared_kb = std.num.max(rows[i].shared_kb, p.shared_kb)
-            rows[i].age = std.num.max(rows[i].age, p.age)
+            rows[i].threads += p.threads
+            if p.age > rows[i].age {
+                rows[i].age = p.age
+                rows[i].command = short_command(p.command, p.comm)
+            }
         } else {
             at.insert(key.clone(), rows.len())
-            rows.push(Row { key, name: p.name.clone(), count: 1, cpu: p.cpu, mem_kb: own_kb, shared_kb: p.shared_kb, age: p.age })
+            rows.push(Row { key, name: p.name.clone(), count: 1, cpu: p.cpu, mem_kb: own_kb, shared_kb: p.shared_kb, age: p.age, threads: p.threads, command: short_command(p.command, p.comm) })
         }
     }
     for row in mut rows { row.mem_kb += row.shared_kb }

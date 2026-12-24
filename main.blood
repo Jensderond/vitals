@@ -2,7 +2,7 @@
 namespace vitals
 
 const USAGE: str = """
-    vitals: what is using your CPU and memory, on a small screen
+    vitals: what is using your CPU and memory, on any screen
 
       vitals            live view
       vitals --once     print the top 10 and exit
@@ -12,7 +12,7 @@ const USAGE: str = """
 
     Keys: up/down select, enter details, esc back, c sort by CPU,
     m sort by memory, a sort by age, g group by app or list processes,
-    x stop the open process, q quit.
+    x stop the open process, d dashboard or compact view, q quit.
     You can also tap rows, column titles and the bottom line.
 
     100% CPU is one full core, so an app can go above 100%.
@@ -85,18 +85,24 @@ pub fn main() -> u8 {
 
         // The first frame has no CPU usage yet, so the second sample comes after one tick.
         let next_sample = std.sys.Clock.now() + TICK_MS * 1_000_000
+        let was_on_dashboard = false
         let status = tui.run(
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v =>
                 let now = std.sys.Clock.now()
                 // Look again soon after stopping a process, to show whether it worked.
                 if s.carry_out_stop() { next_sample = now + TICK_MS * 1_000_000 }
-                if now >= next_sample {
+                let sampled = now >= next_sample
+                if sampled {
                     next_sample = now + SAMPLE_NS
                     s.sampler.sample()
                     s.after_sample()
                     s.notice = update_notice()
                 }
+                // The dashboard needs more figures, and gets them as soon as it opens.
+                let on_dashboard = s.shows_dashboard(v.cols, v.rows)
+                if on_dashboard && (sampled || !was_on_dashboard) { s.sampler.sample_devices(std.sys.Clock.now()) }
+                was_on_dashboard = on_dashboard
                 draw(mut s, mut v)
             },
             { mut s, move msg => s.update(msg) },

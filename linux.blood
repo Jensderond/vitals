@@ -1,0 +1,48 @@
+/// Takes a reading on Linux, from `/proc`. The parsers are in `procfs.blood`.
+namespace vitals
+
+/// The text of a `/proc` file, or `""` when it is gone or not ours to read. Processes end
+/// between listing and reading all the time.
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) ?? []
+    std.text.from_utf8_lossy(bytes)
+}
+
+pub fn first_word(text: str) -> str {
+    let words = std.text.split_whitespace(text)
+    if words.len() > 0 { words[0].clone() } else { "" }
+}
+
+pub fn read_linux() -> Reading needs { std.sys.Fs } {
+    let ticks = parse_cpu(read_or_empty("/proc/stat"))
+    let uptime = first_word(read_or_empty("/proc/uptime"))
+    let page_kb = parse_page_kb(read_or_empty("/proc/self/smaps"))
+    let procs: Vec<ProcReading> = []
+    for entry in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(entry.name) ?? 0
+        if pid == 0 { continue }
+        let .Some(stat) = parse_pid_stat(read_or_empty("/proc/$pid/stat")) else { continue }
+        let (resident, shared) = parse_statm(read_or_empty("/proc/$pid/statm"))
+        procs.push(ProcReading {
+            pid, start: stat.start, comm: stat.comm.clone(), state: stat.state.clone(),
+            threads: stat.threads, time: stat.ticks, kernel: stat.kernel,
+            mem_kb: resident * page_kb, shared_kb: shared * page_kb,
+        })
+    }
+    Reading {
+        memory: parse_memory(read_or_empty("/proc/meminfo")),
+        load: first_word(read_or_empty("/proc/loadavg")),
+        uptime: std.num.parse_u64(uptime[0..uptime.find(".") ?? 0]) ?? 0,
+        host: first_word(read_or_empty("/proc/sys/kernel/hostname")),
+        // Processes and cores count the same ticks, and all cores together count one per core.
+        clock: if ticks.len() > 0 { ticks[0].total } else { 0 },
+        clock_rate: std.num.max(ticks.len(), 2) - 1,
+        ticks, procs,
+    }
+}
+
+/// The command line of a process. Kernel threads have none.
+pub fn read_linux_args(pid: u64) -> Vec<str> needs { std.sys.Fs } {
+    let raw = read_or_empty("/proc/$pid/cmdline")
+    [arg.clone() for arg in raw.split("\0") if arg.len() > 0]
+}

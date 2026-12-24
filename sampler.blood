@@ -1,0 +1,190 @@
+/// Turns readings of the system into usage: what each app did between one reading and the next.
+namespace vitals
+
+pub struct Proc {
+    pub pid: u64
+    pub start: u64
+    pub comm: str
+    pub name: str
+    pub command: str
+    pub state: str
+    pub threads: u64
+    pub ticks: u64
+    /// Permille of one core, so a process that fills two cores has 2000.
+    pub cpu: u64
+    pub mem_kb: u64
+    /// The part of `mem_kb` that other processes can share.
+    pub shared_kb: u64
+}
+
+/// One look at the system, in the same form on Linux and macOS.
+pub struct Reading {
+    /// All cores together first, then one entry per core.
+    pub ticks: Vec<CpuTicks> = []
+    pub memory: Memory = Memory {}
+    pub load: str = ""
+    pub uptime: u64 = 0
+    pub host: str = ""
+    /// A clock for turning process CPU time into usage. It moves `clock_rate` units while a process
+    /// that fills one core gains one unit of `ProcReading.time`.
+    pub clock: u64 = 0
+    pub clock_rate: u64 = 1
+    pub procs: Vec<ProcReading> = []
+}
+
+pub struct ProcReading {
+    pub pid: u64
+    /// Start time, or 0 when the system doesn't tell. Together with the PID it identifies a process.
+    pub start: u64 = 0
+    pub comm: str
+    pub state: str
+    /// 0 when the system doesn't tell.
+    pub threads: u64 = 0
+    /// CPU time used since the process started.
+    pub time: u64
+    /// Whether this is a thread of the kernel itself, not a program.
+    pub kernel: bool = false
+    pub mem_kb: u64
+    pub shared_kb: u64 = 0
+}
+
+pub struct Sampler {
+    pub ready: bool = false
+    pub cpu: u64 = 0
+    pub cores: Vec<u64> = []
+    pub memory: Memory = Memory {}
+    pub load: str = ""
+    pub uptime: u64 = 0
+    pub host: str = ""
+    pub procs: Vec<Proc> = []
+    priv ticks: Vec<CpuTicks> = []
+    priv clock: u64 = 0
+    priv mach: MachPorts = MachPorts {}
+}
+
+pub fn Sampler.open() -> Sampler needs { std.sys.Fs, std.sys.Process, std.sys.Clock, MacSys } {
+    let s = Sampler {}
+    s.sample()
+    s
+}
+
+/// Why vitals can't work here, if it can't.
+pub fn Sampler.problem(s: Sampler) -> Option<str> {
+    if s.procs.len() == 0 { return .Some("can't list processes") }
+    if s.ticks.len() < 2 { return .Some("can't read CPU usage") }
+    if s.memory.total_kb == 0 { return .Some("can't read memory usage") }
+    .None
+}
+
+/// Takes a reading. CPU usage covers the time since the previous one.
+pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, MacSys } {
+    let is_mac = std.os.target() is .MacOs
+    let r = if is_mac { read_macos(mut s.mach) } else { read_linux() }
+    let had_previous = s.ticks.len() > 0 && s.ticks.len() == r.ticks.len()
+    let elapsed = if had_previous { r.clock.saturating_sub(s.clock) } else { 0 }
+    if had_previous {
+        s.cpu = usage(s.ticks[0], r.ticks[0])
+        s.cores = [usage(s.ticks[i], r.ticks[i]) for i in 1..r.ticks.len()]
+    }
+
+    let known: Map<u64, u64> = Map.new()
+    for i in 0..s.procs.len() { known.insert(s.procs[i].pid, i) }
+    let commands: Option<Map<u64, str>> = .None
+    let procs: Vec<Proc> = []
+    for p in r.procs {
+        let name = ""
+        let command = ""
+        let cpu: u64 = 0
+        let same = false
+        if known.lookup(p.pid) is .Some(at) {
+            if s.procs[at].start == p.start {
+                cpu = permille(p.time.saturating_sub(s.procs[at].ticks) * r.clock_rate, elapsed)
+                // A process that starts another program keeps its PID but changes its name.
+                same = s.procs[at].comm == p.comm
+                if same {
+                    name = s.procs[at].name.clone()
+                    command = s.procs[at].command.clone()
+                }
+            }
+        }
+        if !same {
+            if is_mac {
+                // One run of `ps` gives every command line, so ask at most once per sample.
+                if commands is .None { commands = .Some(read_macos_commands()) }
+                name = mac_app_name(p.comm)
+                command = match commands { .Some(all) => all.get(p.pid) ?? p.comm.clone(), .None => p.comm.clone() }
+            } else {
+                let args = read_linux_args(p.pid)
+                name = if p.kernel { "kernel" } else { app_name(p.comm, args) }
+                command = if args.len() > 0 { std.text.join(args, " ") } else { "[${p.comm}]" }
+            }
+        }
+        procs.push(Proc {
+            pid: p.pid, start: p.start, comm: p.comm.clone(), name, command, state: p.state.clone(),
+            threads: p.threads, ticks: p.time, cpu, mem_kb: p.mem_kb, shared_kb: p.shared_kb,
+        })
+    }
+    s.procs = procs
+    s.ticks = r.ticks.clone()
+    s.clock = r.clock
+    s.memory = r.memory
+    s.load = r.load.clone()
+    s.uptime = r.uptime
+    s.host = r.host.clone()
+    s.ready = had_previous
+}
+
+priv fn usage(before: CpuTicks, after: CpuTicks) -> u64 {
+    std.num.min(permille(after.busy.saturating_sub(before.busy), after.total.saturating_sub(before.total)), 1000)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Cpu, Mem }
+
+/// One line in the list: an app with all its processes, or a single process.
+pub struct Row {
+    pub key: str
+    pub name: str
+    pub count: u64
+    pub cpu: u64
+    pub mem_kb: u64
+    priv shared_kb: u64
+}
+
+/// The key of the row that `p` belongs to.
+pub fn row_key(p: Proc, grouped: bool) -> str { if grouped { p.name.clone() } else { "${p.pid}" } }
+
+/// Builds the list, heaviest first.
+///
+/// Processes of one app share memory. Adding up their totals would count that memory many times,
+/// so an app's memory is everything its processes don't share, plus the largest shared part once.
+pub fn build_rows(procs: Vec<Proc>, grouped: bool, sort: Sort) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let at: Map<str, u64> = Map.new()
+    for p in procs {
+        let key = row_key(p, grouped)
+        let own_kb = p.mem_kb.saturating_sub(p.shared_kb)
+        if at.lookup(key) is .Some(i) {
+            rows[i].count += 1
+            rows[i].cpu += p.cpu
+            rows[i].mem_kb += own_kb
+            rows[i].shared_kb = std.num.max(rows[i].shared_kb, p.shared_kb)
+        } else {
+            at.insert(key.clone(), rows.len())
+            rows.push(Row { key, name: p.name.clone(), count: 1, cpu: p.cpu, mem_kb: own_kb, shared_kb: p.shared_kb })
+        }
+    }
+    for row in mut rows { row.mem_kb += row.shared_kb }
+    rows.sort_by { a, b => heavier_first(sort, a.cpu, a.mem_kb, b.cpu, b.mem_kb) }
+    rows
+}
+
+/// Orders by the chosen column and settles ties with the other one.
+pub fn heavier_first(sort: Sort, a_cpu: u64, a_mem: u64, b_cpu: u64, b_mem: u64) -> Ordering {
+    let by_cpu = b_cpu.cmp(a_cpu)
+    let by_mem = b_mem.cmp(a_mem)
+    match sort {
+        .Cpu => if by_cpu is .Equal { by_mem } else { by_cpu },
+        .Mem => if by_mem is .Equal { by_cpu } else { by_mem },
+    }
+}

@@ -1,0 +1,387 @@
+/// The screen: what is selected, how keys and taps change that, and how it all fits in a few cells.
+namespace vitals
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    SortBy { sort: Sort }
+    ToggleGroup
+    Open { row: u64 }
+    Back
+    Quit
+}
+
+pub struct State {
+    pub sampler: Sampler
+    pub rows: Vec<Row> = []
+    pub sort: Sort = .Cpu
+    pub grouped: bool = true
+    pub selected: u64 = 0
+    /// The key of the selected row once the user has moved, so the selection stays on the same app
+    /// when the order changes. Empty means the selection stays on the top row.
+    pub selected_key: str = ""
+    pub top: u64 = 0
+    /// The key of the row whose details are open.
+    pub detail: Option<str> = .None
+    pub detail_top: u64 = 0
+    /// How many list rows fitted in the last frame, for paging.
+    pub page: u64 = 1
+}
+
+/// Rebuilds the list after a new sample or a change of order or grouping.
+pub fn State.refresh(mut s: State) {
+    s.rows = build_rows(s.sampler.procs, s.grouped, s.sort)
+    let at: u64 = 0
+    if s.selected_key.len() > 0 {
+        at = std.num.min(s.selected, s.rows.len().saturating_sub(1))
+        for i in 0..s.rows.len() {
+            if s.rows[i].key == s.selected_key { at = i; break }
+        }
+    }
+    s.selected = at
+}
+
+/// Selects row `at`, or the last row when the list is shorter.
+pub fn State.select(mut s: State, at: u64) {
+    if s.rows.len() == 0 { return }
+    s.selected = std.num.min(at, s.rows.len() - 1)
+    s.selected_key = if s.selected == 0 { "" } else { s.rows[s.selected].key.clone() }
+}
+
+/// Moves down by `by` rows, or up when `up`: the selection in the list, the text in the details.
+pub fn State.move_by(mut s: State, by: u64, up: bool) {
+    if s.detail is .Some(_) {
+        s.detail_top = if up { s.detail_top.saturating_sub(by) } else { s.detail_top + by }
+    } else {
+        let to = if up { s.selected.saturating_sub(by) } else { s.selected + by }
+        s.select(to)
+    }
+}
+
+pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .SortBy(sort) => {
+            s.sort = sort
+            s.refresh()
+        }
+        .ToggleGroup => {
+            s.grouped = !s.grouped
+            s.selected_key = ""
+            s.refresh()
+        }
+        .Open(row) => {
+            if row < s.rows.len() {
+                s.select(row)
+                s.detail = .Some(s.rows[row].key.clone())
+                s.detail_top = 0
+            }
+        }
+        .Back => { s.detail = .None }
+        .Quit => { return .Quit }
+    }
+    .Redraw
+}
+
+pub fn State.on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    if ev is .Mouse { kind, .. } {
+        if kind == terminal.MOUSE_SCROLL_UP { s.move_by(1, true); return .Redraw }
+        if kind == terminal.MOUSE_SCROLL_DOWN { s.move_by(1, false); return .Redraw }
+        return .None
+    }
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE || (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return .None }
+    let in_detail = s.detail is .Some(_)
+    if code == 'q' { return s.update(if in_detail { .Back } else { .Quit }) }
+    if code == terminal.KEY_ESCAPE || code == terminal.KEY_LEFT || code == terminal.KEY_BACKSPACE || code == 'h' {
+        return s.update(.Back)
+    }
+    if code == terminal.KEY_UP || code == 'k' { s.move_by(1, true); return .Redraw }
+    if code == terminal.KEY_DOWN || code == 'j' { s.move_by(1, false); return .Redraw }
+    if code == terminal.KEY_PAGE_UP { s.move_by(s.page, true); return .Redraw }
+    if code == terminal.KEY_PAGE_DOWN || code == ' ' { s.move_by(s.page, false); return .Redraw }
+    if code == 'c' { return s.update(.SortBy(.Cpu)) }
+    if code == 'm' { return s.update(.SortBy(.Mem)) }
+    if in_detail { return .None }
+    if code == 'g' { return s.update(.ToggleGroup) }
+    if code == terminal.KEY_ENTER || code == terminal.KEY_RIGHT || code == 'l' {
+        return s.update(.Open(s.selected))
+    }
+    .None
+}
+
+const ONE_LINE: tui.Box = tui.Box { width: .Fill, height: .Fixed(1), gap: 1 }
+
+/// The overview and the list stop here on a wider terminal, so the figures stay near their names.
+/// A phone can also show only the left part of a terminal that was sized for a bigger screen.
+priv const MAX_WIDTH: u16 = 80
+priv const CAPPED_LINE: tui.Box = tui.Box { max_width: MAX_WIDTH, ..ONE_LINE }
+
+/// From this many rows on there is room for spacing and a big back button.
+priv const ROOMY_ROWS: u16 = 18
+
+/// Green, yellow or red for a load in permille.
+priv fn load_ink(theme: tui.Theme, permille: u64) -> tui.Color {
+    if permille >= 850 { theme.danger.foreground } else if permille >= 600 { theme.warn.foreground } else { theme.ok.foreground }
+}
+
+/// `CPU ██████░░░░  45%`
+priv fn meter(mut v: tui.View<Msg>, label: str, load: u64, value: str) {
+    let theme = v.theme()
+    v.row(CAPPED_LINE) { mut v =>
+        v.text(label, .{ bold: true, width: .Fixed(3) })
+        v.progress(.{ permille: std.num.min(load, 1000).to_u16(), foreground: load_ink(theme, load) })
+        v.text(value)
+    }
+}
+
+pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        if s.detail is .Some(key) {
+            let key = key.clone()
+            draw_detail(mut s, mut v, key)
+        } else {
+            draw_list(mut s, mut v)
+        }
+    }
+}
+
+/// Draws the overview and returns how many lines it took. A short screen, such as a phone with its
+/// keyboard open, gets one line so that the list keeps the rest.
+priv fn draw_overview(s: State, mut v: tui.View<Msg>) -> u64 {
+    let theme = v.theme()
+    let m = s.sampler.memory
+    let mem_load = permille(m.used_kb(), m.total_kb)
+    let cpu_text = if s.sampler.ready { fmt_percent(s.sampler.cpu) } else { "..." }
+    if v.rows < 12 {
+        v.row(CAPPED_LINE) { mut v =>
+            v.text("CPU", .{ bold: true })
+            v.text(cpu_text, .{ foreground: load_ink(theme, s.sampler.cpu) })
+            v.text("MEM", .{ bold: true })
+            v.text("${fmt_kb(m.used_kb())}/${fmt_kb(m.total_kb)}", .{ foreground: load_ink(theme, mem_load) })
+        }
+        return 1
+    }
+    let used: u64 = 2
+    if v.rows >= 16 {
+        v.row(CAPPED_LINE) { mut v =>
+            v.text_untrusted(s.sampler.host, .{ bold: true, width: .Fill })
+            v.text("up ${fmt_uptime(s.sampler.uptime)}  load ${s.sampler.load}", .{ dim: true })
+        }
+        used += 1
+    }
+    meter(mut v, "CPU", s.sampler.cpu, cpu_text)
+    if s.sampler.cores.len() > 1 {
+        v.row(CAPPED_LINE) { mut v =>
+            v.text("", .{ width: .Fixed(3) })
+            v.text(core_blocks(s.sampler.cores, std.num.min(v.cols, MAX_WIDTH).to_u64().saturating_sub(12)), .{ foreground: load_ink(theme, s.sampler.cpu), width: .Fill })
+            v.text("${s.sampler.cores.len()} cores", .{ dim: true })
+        }
+        used += 1
+    }
+    meter(mut v, "MEM", mem_load, "${fmt_kb(m.used_kb())}/${fmt_kb(m.total_kb)}")
+    if v.rows >= 16 && m.swap_used_kb() > 0 {
+        meter(mut v, "SWP", permille(m.swap_used_kb(), m.swap_total_kb), "${fmt_kb(m.swap_used_kb())}/${fmt_kb(m.swap_total_kb)}")
+        used += 1
+    }
+    used
+}
+
+/// A column title that sorts by its column when tapped.
+priv fn column_title(mut v: tui.View<Msg>, title: str, width: u16, sort: Sort, active: bool) {
+    let label = if active { "$title▾" } else { "$title " }
+    v.text(label, .{ width: .Fixed(width), align: .End, bold: active, dim: !active })
+    v.on_click(.SortBy(sort))
+}
+
+priv const CPU_WIDTH: u16 = 6
+priv const MEM_WIDTH: u16 = 6
+priv const PID_WIDTH: u16 = 8
+
+priv fn draw_list(mut s: State, mut v: tui.View<Msg>) {
+    let theme = v.theme()
+    let has_footer = v.rows >= 12
+    let used = draw_overview(s, mut v) + 1 + (if has_footer { 1 } else { 0 })
+    let page = std.num.max(v.rows.to_u64().saturating_sub(used), 1)
+    s.page = page
+    // Keep the selection on screen, and don't leave empty lines below a list that could fill them.
+    if s.selected < s.top { s.top = s.selected }
+    if s.selected >= s.top + page { s.top = s.selected + 1 - page }
+    s.top = std.num.min(s.top, s.rows.len().saturating_sub(page))
+
+    v.row(CAPPED_LINE) { mut v =>
+        v.text(if s.grouped { "APP" } else { "PROCESS" }, .{ dim: true, width: .Fill })
+        v.on_click(.ToggleGroup)
+        column_title(mut v, "CPU", CPU_WIDTH, .Cpu, s.sort == .Cpu)
+        column_title(mut v, "MEM", MEM_WIDTH, .Mem, s.sort == .Mem)
+    }
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        for i in s.top..std.num.min(s.top + page, s.rows.len()) {
+            let background = if i == s.selected { theme.selected } else { tui.Color {} }
+            v.row(.{ background, ..CAPPED_LINE }) { mut v =>
+                v.row(.{ clip: true, ..ONE_LINE }) { mut v =>
+                    // PIDs line up at the right, but a process count belongs next to its app.
+                    v.text_untrusted(s.rows[i].name, .{ bold: i == s.selected, width: if s.grouped { .Hug } else { .Fill } })
+                    if s.grouped && s.rows[i].count > 1 { v.text("x${s.rows[i].count}", .{ dim: true }) }
+                    if !s.grouped { v.text(s.rows[i].key, .{ dim: true }) }
+                }
+                let cpu = if s.sampler.ready { fmt_percent(s.rows[i].cpu) } else { "..." }
+                v.text(cpu, .{ width: .Fixed(CPU_WIDTH), align: .End, dim: s.rows[i].cpu < 5 })
+                v.text(fmt_kb(s.rows[i].mem_kb), .{ width: .Fixed(MEM_WIDTH), align: .End })
+            }
+            v.on_click(.Open(i))
+        }
+    }
+    if has_footer {
+        v.row(CAPPED_LINE) { mut v =>
+            hint(mut v, "c", "cpu", .SortBy(.Cpu))
+            hint(mut v, "m", "mem", .SortBy(.Mem))
+            hint(mut v, "g", if s.grouped { "split" } else { "group" }, .ToggleGroup)
+            hint(mut v, "q", "quit", .Quit)
+        }
+    }
+}
+
+/// `c:cpu`, which also works as a button.
+priv fn hint(mut v: tui.View<Msg>, key: str, label: str, msg: Msg) {
+    v.text("$key:$label", .{ dim: true })
+    v.on_click(msg)
+}
+
+/// The top line of the details. All of it goes back when tapped, so the target is as wide as the
+/// screen, and it is the one part that shows however short the screen is.
+priv fn back_bar(mut v: tui.View<Msg>, title: str) {
+    let theme = v.theme()
+    v.row(ONE_LINE) { mut v =>
+        v.text(" ← Back ", .{ foreground: theme.accent.foreground, bold: true, reverse: true })
+        v.text_untrusted(title, .{ bold: true, width: .Fill })
+    }
+    v.on_click(.Back)
+}
+
+/// A bigger back button in reach of a thumb, for screens with room to spare.
+priv fn back_button(mut v: tui.View<Msg>) {
+    let theme = v.theme()
+    v.col(tui.Box { width: .Fill, height: .Fixed(3), max_width: MAX_WIDTH, border: .Rounded, border_color: theme.accent.foreground }) { mut v =>
+        v.text("← Back to list", .{ width: .Fill, align: .Center, bold: true, foreground: theme.accent.foreground })
+    }
+    v.on_click(.Back)
+}
+
+priv fn draw_detail(mut s: State, mut v: tui.View<Msg>, key: str) {
+    let members = [i for i in 0..s.sampler.procs.len() if row_key(s.sampler.procs[i], s.grouped) == key]
+    let sort = s.sort
+    members.sort_by { a, b =>
+        heavier_first(sort, s.sampler.procs[a].cpu, s.sampler.procs[a].mem_kb, s.sampler.procs[b].cpu, s.sampler.procs[b].mem_kb)
+    }
+    let title = if members.len() > 0 { s.sampler.procs[members[0]].name.clone() } else if s.grouped { key.clone() } else { "PID $key" }
+    let roomy = v.rows >= ROOMY_ROWS
+    back_bar(mut v, title)
+    if roomy { blank(mut v) }
+    v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
+        if members.len() == 0 {
+            v.text("No longer running.")
+        } else {
+            let used = 1 + (if roomy { 4 } else { 0 }) + draw_totals(s, mut v, key, members)
+            let left = v.rows.to_u64().saturating_sub(used)
+            if members.len() == 1 { draw_process(mut s, mut v, members[0]) } else { draw_processes(mut s, mut v, members, left) }
+        }
+    }
+    if roomy { back_button(mut v) }
+}
+
+priv fn blank(mut v: tui.View<Msg>) { v.text("", .{ height: .Fixed(1) }) }
+
+/// Draws what the app uses in total and returns how many lines it took.
+priv fn draw_totals(s: State, mut v: tui.View<Msg>, key: str, members: Vec<u64>) -> u64 {
+    let cpu: u64 = 0
+    for i in members { cpu += s.sampler.procs[i].cpu }
+    let mem_kb: u64 = 0
+    for row in s.rows { if row.key == key { mem_kb = row.mem_kb } }
+    let cores = std.num.max(s.sampler.cores.len(), 1)
+    let count = if members.len() == 1 { "1 process" } else { "${members.len()} processes" }
+    if v.rows < 12 {
+        v.row(ONE_LINE) { mut v =>
+            v.text("CPU", .{ bold: true })
+            v.text(if s.sampler.ready { fmt_percent(cpu) } else { "..." })
+            v.text("MEM", .{ bold: true })
+            v.text(fmt_kb(mem_kb))
+            v.text(count, .{ dim: true })
+        }
+        return 1
+    }
+    meter(mut v, "CPU", cpu / cores, if s.sampler.ready { "${fmt_cores(cpu)} of $cores cores" } else { "..." })
+    let mem_load = permille(mem_kb, s.sampler.memory.total_kb)
+    meter(mut v, "MEM", mem_load, "${fmt_kb(mem_kb)} (${fmt_percent(mem_load)})")
+    2
+}
+
+/// The details of an app with one process.
+priv fn draw_process(mut s: State, mut v: tui.View<Msg>, i: u64) {
+    if v.rows < 12 {
+        v.text("PID ${s.sampler.procs[i].pid}, ${state_name(s.sampler.procs[i].state)}", .{ dim: true })
+    } else {
+        if v.rows >= ROOMY_ROWS { blank(mut v) }
+        field(mut v, "PID", "${s.sampler.procs[i].pid}")
+        field(mut v, "State", state_name(s.sampler.procs[i].state))
+        if s.sampler.procs[i].threads > 0 { field(mut v, "Threads", "${s.sampler.procs[i].threads}") }
+        if v.rows >= ROOMY_ROWS { blank(mut v) }
+        v.text("Command", .{ dim: true })
+    }
+    // A command can be longer than the screen, so it scrolls.
+    let lines = s.sampler.procs[i].command.len() / std.num.max(v.cols.to_u64(), 1)
+    s.detail_top = std.num.min(s.detail_top, lines)
+    s.page = 3
+    v.scroll("command", tui.Scroll { width: .Fill, height: .Fill, offset_y: s.detail_top.to_u32(), scrollbar: false }) { mut v =>
+        v.text_untrusted(s.sampler.procs[i].command, .{ width: .Fill, wrap: true })
+    }
+}
+
+priv fn field(mut v: tui.View<Msg>, label: str, value: str) {
+    v.row(ONE_LINE) { mut v =>
+        v.text(label, .{ dim: true, width: .Fixed(8) })
+        v.text(value, .{ width: .Fill })
+    }
+}
+
+/// The processes of one app in `left` lines. The figures come first: on a phone the terminal can be
+/// wider than what shows, and then the right side is out of sight.
+priv fn draw_processes(mut s: State, mut v: tui.View<Msg>, members: Vec<u64>, left: u64) {
+    // A narrow screen gives the command a line of its own.
+    let wide = v.cols >= 80
+    let spaced = v.rows >= ROOMY_ROWS
+    let lines = left.saturating_sub(if spaced { 2 } else { 1 })
+    let page = std.num.max(if wide { lines } else { lines / 2 }, 1)
+    s.page = page
+    s.detail_top = std.num.min(s.detail_top, members.len().saturating_sub(page))
+    let shown_to = std.num.min(s.detail_top + page, members.len())
+    if spaced { blank(mut v) }
+    v.row(ONE_LINE) { mut v =>
+        column_title(mut v, "CPU", CPU_WIDTH, .Cpu, s.sort == .Cpu)
+        column_title(mut v, "MEM", MEM_WIDTH, .Mem, s.sort == .Mem)
+        v.text("PID", .{ dim: true, width: .Fixed(PID_WIDTH) })
+        v.text(if members.len() > page { "${s.detail_top + 1}-$shown_to of ${members.len()}" } else { "" }, .{ dim: true })
+    }
+    for at in s.detail_top..shown_to {
+        let i = members[at]
+        let command = short_command(s.sampler.procs[i].command, s.sampler.procs[i].comm)
+        v.row(ONE_LINE) { mut v =>
+            v.text(if s.sampler.ready { fmt_percent(s.sampler.procs[i].cpu) } else { "..." }, .{ width: .Fixed(CPU_WIDTH), align: .End, bold: true })
+            v.text(fmt_kb(s.sampler.procs[i].mem_kb), .{ width: .Fixed(MEM_WIDTH), align: .End, bold: true })
+            v.text("${s.sampler.procs[i].pid}", .{ width: .Fixed(PID_WIDTH) })
+            if wide {
+                v.text_untrusted(command, .{ width: .Fill, dim: true })
+            } else {
+                v.text(state_name(s.sampler.procs[i].state), .{ width: .Fill, dim: true })
+            }
+        }
+        if !wide {
+            v.row(ONE_LINE) { mut v =>
+                v.text("", .{ width: .Fixed(1) })
+                v.text_untrusted(command, .{ width: .Fill, dim: true })
+            }
+        }
+    }
+}
+
+priv fn state_name(code: str) -> str {
+    if code == "R" { "running" } else if code == "D" || code == "U" { "waiting for disk" } else if code == "Z" { "zombie" } else if code == "T" { "stopped" } else { "sleeping" }
+}

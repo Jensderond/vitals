@@ -1,0 +1,45 @@
+/// Short number formats for narrow columns.
+namespace vitals
+
+/// A size in at most 5 columns: `512K`, `45M`, `1.2G`, `128G`.
+pub fn fmt_kb(kb: u64) -> str {
+    let mb = (kb + 512) / 1024
+    if kb < 1000 { return "${kb}K" }
+    if mb < 1000 { return "${mb}M" }
+    let tenths = (kb * 10 + 524_288) / 1_048_576
+    if tenths < 1000 { "${tenths / 10}.${tenths % 10}G" } else { "${tenths / 10}G" }
+}
+
+/// Permille as a whole percentage: `45%`.
+pub fn fmt_percent(permille: u64) -> str { "${(permille + 5) / 10}%" }
+
+/// Permille of one core as a number of cores: `1.2`.
+pub fn fmt_cores(permille: u64) -> str {
+    let tenths = (permille + 50) / 100
+    "${tenths / 10}.${tenths % 10}"
+}
+
+/// `3d 4h`, `4h 12m` or `12m`.
+pub fn fmt_uptime(seconds: u64) -> str {
+    let minutes = seconds / 60
+    let hours = minutes / 60
+    let days = hours / 24
+    if days > 0 { "${days}d ${hours % 24}h" } else if hours > 0 { "${hours}h ${minutes % 60}m" } else { "${minutes}m" }
+}
+
+/// One block character per core, taller when busier. With more cores than columns, each
+/// character shows the busiest of a few neighbouring cores.
+pub fn core_blocks(cores: Vec<u64>, width: u64) -> str {
+    let blocks = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"]
+    let out = ""
+    if width == 0 { return out }
+    let per = (cores.len() + width - 1) / width
+    let i: u64 = 0
+    while i < cores.len() {
+        let peak: u64 = 0
+        for j in i..std.num.min(i + per, cores.len()) { peak = std.num.max(peak, cores[j]) }
+        out.push(blocks[std.num.min(peak * 8 / 1000, 7)])
+        i += per
+    }
+    out
+}

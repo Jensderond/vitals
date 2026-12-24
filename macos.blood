@@ -1,0 +1,250 @@
+/// Takes a reading on macOS.
+///
+/// The process list comes from `ps`, because macOS lets only `ps` and root see the CPU and memory of
+/// other users' processes, such as `WindowServer`. The load of each core comes from the kernel.
+namespace vitals
+
+/// What `proc_pid_rusage` fills in: `struct rusage_info_v0`, 12 words of 8 bytes.
+@derive(Copy)
+@repr(C)
+pub struct RusageV0 { words: [u64; 12] }
+
+/// Where `ri_phys_footprint` is in `RusageV0`.
+priv const FOOTPRINT_WORD: u64 = 9
+priv const PROCESSOR_CPU_LOAD_INFO: i32 = 2
+/// Ticks per core: user, system, idle and nice.
+priv const CORE_WORDS: u64 = 4
+priv const MAX_CORE_WORDS: u64 = 1024
+
+pub shareable extern service MacSys {
+    @target(os: "macos")
+    priv fn host_port() -> u32 = "mach_host_self";
+    @target(os: "macos")
+    priv fn task_port() -> u32 = "task_self_trap";
+    @target(os: "macos")
+    priv fn processor_info(host: u32, flavor: i32, mut cores: u32, mut info: u64, mut words: u32) -> i32 = "host_processor_info";
+    @target(os: "macos")
+    priv fn copy_memory(task: u32, from: u64, bytes: u64, @ptr mut into: [u32], mut copied: u64) -> i32 = "vm_read_overwrite";
+    @target(os: "macos")
+    priv fn free_memory(task: u32, at: u64, bytes: u64) -> i32 = "vm_deallocate";
+    @target(os: "macos")
+    priv fn rusage(pid: i32, flavor: i32, mut info: RusageV0) -> i32 = "proc_pid_rusage";
+}
+
+/// The kernel's handles for this machine and this process. Asking for them again each time would
+/// add a reference that nothing releases.
+@derive(Copy)
+pub struct MachPorts {
+    host: u32 = 0
+    task: u32 = 0
+}
+
+/// Runs a system program and returns what it prints, or `""` when it fails.
+pub fn run_or_empty(argv: Vec<str>) -> str needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    // With another locale the decimals have a comma.
+    cmd.env = .Some(["LC_ALL=C"])
+    let output = (try std.sys.run_bytes(cmd, 0)).ok()
+    match output { .Some(done) => std.text.from_utf8_lossy(done.stdout), .None => "" }
+}
+
+/// `-ww` keeps long lines whole. Each column has its own `-o`, because macOS takes everything after
+/// `=` as the title of that column.
+pub fn ps_processes() -> Vec<str> {
+    ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", "state=", "-o", "rss=", "-o", "time=", "-o", "comm="].to_vec()
+}
+
+pub fn ps_commands() -> Vec<str> { ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", "args="].to_vec() }
+
+pub fn read_macos(mut ports: MachPorts) -> Reading needs { std.sys.Process, std.sys.Clock, MacSys } {
+    let info = run_or_empty([
+        "/usr/sbin/sysctl", "hw.memsize", "vm.loadavg", "vm.swapusage", "kern.boottime", "kern.hostname",
+    ].to_vec())
+    let memory = parse_sysctl_memory(info)
+    let used_kb = parse_vm_stat(run_or_empty(["/usr/bin/vm_stat"].to_vec()))
+    memory.available_kb = memory.total_kb.saturating_sub(used_kb)
+    let procs = parse_ps(run_or_empty(ps_processes()))
+    for p in mut procs {
+        let footprint = footprint_kb(p.pid)
+        if footprint > 0 { p.mem_kb = footprint }
+    }
+    let hostname = sysctl_value(info, "kern.hostname")
+    Reading {
+        ticks: read_core_ticks(mut ports), memory, load: parse_load(info),
+        uptime: (std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000).saturating_sub(parse_boot_time(info)),
+        host: hostname[0..hostname.find(".") ?? hostname.len()].clone(),
+        // `ps` counts hundredths of a second and the clock counts nanoseconds.
+        clock: std.sys.Clock.now(), clock_rate: 10_000_000, procs,
+    }
+}
+
+pub fn read_macos_commands() -> Map<u64, str> needs { std.sys.Process } {
+    parse_ps_commands(run_or_empty(ps_commands()))
+}
+
+/// The memory figure that Activity Monitor shows, or 0 for other users' processes.
+priv fn footprint_kb(pid: u64) -> u64 needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let info = RusageV0 { words: [0u64; 12] }
+    if MacSys.rusage(pid.to_i32(), 0, mut info) != 0 { return 0 }
+    info.words[FOOTPRINT_WORD] / 1024
+}
+
+priv fn read_core_ticks(mut ports: MachPorts) -> Vec<CpuTicks> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return [] }
+    if ports.task == 0 { ports = MachPorts { host: MacSys.host_port(), task: MacSys.task_port() } }
+    let cores: u32 = 0
+    let at: u64 = 0
+    let count: u32 = 0
+    if MacSys.processor_info(ports.host, PROCESSOR_CPU_LOAD_INFO, mut cores, mut at, mut count) != 0 { return [] }
+    // The kernel puts the numbers in new memory of this process, to copy and then give back.
+    let words: [u32; 1024] = [0u32; 1024]
+    let copied: u64 = 0
+    let bytes = std.num.min(count.to_u64(), MAX_CORE_WORDS) * 4
+    let status = MacSys.copy_memory(ports.task, at, bytes, mut words, mut copied)
+    let _ = MacSys.free_memory(ports.task, at, count.to_u64() * 4)
+    if status != 0 { return [] }
+    core_ticks(words[0..copied / 4])
+}
+
+/// Groups the kernel's numbers per core and puts the sum of all cores first.
+pub fn core_ticks(words: [u32]) -> Vec<CpuTicks> {
+    let out: Vec<CpuTicks> = [CpuTicks {}].to_vec()
+    for core in 0..words.len() / CORE_WORDS {
+        let at = core * CORE_WORDS
+        let busy = words[at].to_u64() + words[at + 1].to_u64() + words[at + 3].to_u64()
+        let total = busy + words[at + 2].to_u64()
+        out[0].busy += busy
+        out[0].total += total
+        out.push(CpuTicks { busy, total })
+    }
+    out
+}
+
+/// A decimal number in hundredths: `1024.25M` is 102425.
+priv fn hundredths(text: str) -> u64 {
+    let whole: u64 = 0
+    let decimals: u64 = 0
+    let seen_point = false
+    let bytes: [u8] = text
+    for c in bytes {
+        if c == '.' || c == ',' { seen_point = true; continue }
+        if c < '0' || c > '9' { break }
+        if !seen_point { whole = whole * 10 + (c - '0').to_u64() } else if decimals < 2 { whole = whole * 10 + (c - '0').to_u64(); decimals += 1 }
+    }
+    if decimals == 0 { whole * 100 } else if decimals == 1 { whole * 10 } else { whole }
+}
+
+/// The CPU time that `ps` prints, in hundredths of a second: `0:01.23`, `125:10.00` or `1-02:03:04`.
+pub fn parse_cpu_time(text: str) -> u64 {
+    let day_end = text.find("-") ?? 0
+    let days = std.num.parse_u64(text[0..day_end]) ?? 0
+    let clock = text[(if day_end > 0 { day_end + 1 } else { 0 })..text.len()].clone()
+    let total: u64 = 0
+    for part in clock.split(":") { total = total * 60 + hundredths(part) }
+    days * 8_640_000 + total
+}
+
+/// Reads the lines of `ps_processes`. The name comes last because it can contain spaces.
+pub fn parse_ps(text: str) -> Vec<ProcReading> {
+    let out: Vec<ProcReading> = []
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 5 { continue }
+        let pid = std.num.parse_u64(words[0]) ?? 0
+        let comm = after_words(line, 4)
+        // `ps` lists itself, and is gone by the time anybody reads this.
+        if pid == 0 || comm == "/bin/ps" || comm == "ps" { continue }
+        out.push(ProcReading {
+            pid, comm, state: words[1][0..1].clone(), time: parse_cpu_time(words[3]),
+            mem_kb: std.num.parse_u64(words[2]) ?? 0,
+        })
+    }
+    out
+}
+
+/// Reads the lines of `ps_commands`.
+pub fn parse_ps_commands(text: str) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    for line in text.lines() {
+        let pid = std.num.parse_u64(first_word(line)) ?? 0
+        if pid > 0 { out.insert(pid, after_words(line, 1)) }
+    }
+    out
+}
+
+/// What follows the first `count` words of `line`.
+priv fn after_words(line: str, count: u64) -> str {
+    let at: u64 = 0
+    for _ in 0..count {
+        let (_, end) = std.text.next_word(line, at)
+        at = end
+    }
+    line[at..line.len()].trim().clone()
+}
+
+/// The value that `sysctl` prints for `name`.
+priv fn sysctl_value(text: str, name: str) -> str {
+    for line in text.lines() {
+        if line.starts_with("$name: ") { return line[name.len() + 2..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// The word after `label` and `=`, as in `used = 12.50M`.
+priv fn value_after(text: str, label: str) -> str {
+    let words = std.text.split_whitespace(text)
+    for i in 2..words.len() {
+        if words[i - 1] == "=" && words[i - 2] == label { return words[i].clone() }
+    }
+    ""
+}
+
+pub fn parse_sysctl_memory(text: str) -> Memory {
+    let swap = sysctl_value(text, "vm.swapusage")
+    Memory {
+        total_kb: (std.num.parse_u64(sysctl_value(text, "hw.memsize")) ?? 0) / 1024,
+        swap_total_kb: hundredths(value_after(swap, "total")) * 1024 / 100,
+        swap_free_kb: hundredths(value_after(swap, "free")) * 1024 / 100,
+    }
+}
+
+/// The load of the last minute from `{ 1.50 1.60 1.70 }`.
+pub fn parse_load(text: str) -> str {
+    let words = std.text.split_whitespace(sysctl_value(text, "vm.loadavg"))
+    if words.len() > 1 { words[1].clone() } else { "" }
+}
+
+/// The start of the system in Unix seconds, from `{ sec = 1700000000, usec = 5 }`.
+pub fn parse_boot_time(text: str) -> u64 { hundredths(value_after(sysctl_value(text, "kern.boottime"), "sec")) / 100 }
+
+/// Used memory in KiB as Activity Monitor counts it: app memory, wired memory and compressed memory.
+pub fn parse_vm_stat(text: str) -> u64 {
+    let page_kb: u64 = 16
+    let used: u64 = 0
+    let purgeable: u64 = 0
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 { continue }
+        for i in 1..words.len() {
+            if words[i] == "bytes)" { page_kb = (std.num.parse_u64(words[i - 1]) ?? 16_384) / 1024 }
+        }
+        let pages = hundredths(words[words.len() - 1]) / 100
+        if line.starts_with("Anonymous pages:") || line.starts_with("Pages wired down:") || line.starts_with("Pages occupied by compressor:") { used += pages }
+        if line.starts_with("Pages purgeable:") { purgeable = pages }
+    }
+    used.saturating_sub(purgeable) * page_kb
+}
+
+/// The name to show for a program: the app it belongs to, so that all the helpers of
+/// `/Applications/Google Chrome.app` count as Google Chrome, or else its file name.
+pub fn mac_app_name(comm: str) -> str {
+    // Xcode's compilers are inside its app, but are programs of their own.
+    if !comm.contains(".app/Contents/Developer/") {
+        if (try comm.find(".app/")).ok() is .Some(end) { return base_name(comm[0..end].clone()) }
+    }
+    let program = base_name(comm[0..comm.find(" -") ?? comm.len()].clone())
+    // A login shell has a dash in front.
+    if program.starts_with("-") && program.len() > 1 { program[1..program.len()].clone() } else { program }
+}

@@ -1,0 +1,98 @@
+/// The parsers run everywhere, on text in the format that the macOS tools print. The last test reads
+/// the machine it runs on.
+namespace vitals
+
+test "ps lines keep names with spaces" {
+    let procs = parse_ps("""
+            1 Ss    21344  12:34.56 /sbin/launchd
+          412 S    250000   0:01.23 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+          500 R+     1200   0:00.00 /bin/ps
+        12345 U         0 1-02:03:04 -zsh
+        """)
+    assert procs.len() == 3
+    assert procs[0].pid == 1 && procs[0].state == "S" && procs[0].mem_kb == 21344 && procs[0].time == 75_456
+    assert procs[1].comm == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    assert procs[1].time == 123
+    assert procs[2].time == 9_378_400
+}
+
+test "cpu times also parse with a decimal comma" {
+    assert parse_cpu_time("0:01,23") == 123
+    assert parse_cpu_time("125:10.00") == 751_000
+    assert parse_cpu_time("") == 0
+}
+
+test "commands keep their arguments" {
+    let commands = parse_ps_commands("    1 /sbin/launchd\n  412 /usr/bin/node  x.js --port 80\n")
+    assert commands.get(412)? == "/usr/bin/node  x.js --port 80"
+    assert commands.len() == 2
+}
+
+test "helpers count as the app they belong to" {
+    let helper = "/Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Framework.framework/Helpers/Google Chrome Helper (Renderer).app/Contents/MacOS/Google Chrome Helper (Renderer)"
+    assert mac_app_name(helper) == "Google Chrome"
+    assert mac_app_name("/sbin/launchd") == "launchd"
+    assert mac_app_name("-zsh") == "zsh"
+    assert mac_app_name("node") == "node"
+    assert mac_app_name("/Applications/Xcode.app/Contents/Developer/Toolchains/X.xctoolchain/usr/bin/clang") == "clang"
+}
+
+priv const SYSCTL: str = """
+    hw.memsize: 17179869184
+    vm.loadavg: { 1.52 2.01 2.20 }
+    vm.swapusage: total = 2048.00M  used = 1024.25M  free = 1023.75M  (encrypted)
+    kern.boottime: { sec = 1700000000, usec = 123456 } Tue Nov 14 23:13:20 2023
+    kern.hostname: MacBook-Pro.local
+    """
+
+test "sysctl gives memory, swap, load and boot time" {
+    let m = parse_sysctl_memory(SYSCTL)
+    assert m.total_kb == 16_777_216
+    assert m.swap_total_kb == 2_097_152 && m.swap_free_kb == 1_048_320
+    assert parse_load(SYSCTL) == "1.52"
+    assert parse_boot_time(SYSCTL) == 1_700_000_000
+    assert parse_load("") == "" && parse_boot_time("") == 0
+}
+
+test "used memory is app, wired and compressed memory" {
+    let text = """
+        Mach Virtual Memory Statistics: (page size of 16384 bytes)
+        Pages free:                               10000.
+        Pages active:                            200000.
+        Pages wired down:                         50000.
+        Pages purgeable:                           5000.
+        "Translation faults":                1234567890.
+        File-backed pages:                       100000.
+        Anonymous pages:                         200000.
+        Pages occupied by compressor:             30000.
+        """
+    assert parse_vm_stat(text) == 275_000 * 16
+    assert parse_vm_stat("") == 0
+}
+
+test "core ticks add up to the first entry" {
+    let ticks = core_ticks([10u32, 5, 80, 5, 0, 0, 100, 0])
+    assert ticks.len() == 3
+    assert ticks[0] == CpuTicks { busy: 20, total: 200 }
+    assert ticks[1] == CpuTicks { busy: 20, total: 100 }
+}
+
+test "a live reading makes sense on this machine" {
+    provide { std.sys.Host, MacSys } {
+        let s = Sampler.open()
+        s.sample()
+        assert s.problem() is .None
+        assert s.ready && s.cpu <= 1000 && s.cores.len() > 0
+        assert s.memory.used_kb() > 0 && s.memory.used_kb() < s.memory.total_kb
+        assert s.uptime > 0 && s.load.len() > 0 && s.host.len() > 0
+        let own = std.sys.Process.pid().to_u64()
+        let found = false
+        for p in s.procs { if p.pid == own { found = p.mem_kb > 0 && p.name.len() > 0 } }
+        assert found
+        // `ps` runs on Linux too, so this covers running it and reading what it prints.
+        let listed = false
+        for p in parse_ps(run_or_empty(ps_processes())) { if p.pid == own { listed = p.mem_kb > 0 } }
+        assert listed
+        assert read_macos_commands().contains(own)
+    }
+}

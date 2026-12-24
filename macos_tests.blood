@@ -123,11 +123,13 @@ test "system services and installed apps don't count as started by hand" {
         "/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder", "/usr/libexec/rapportd",
         "/Applications/Slack.app/Contents/MacOS/Slack", "/Users/me/Applications/Figma.app/Contents/MacOS/Figma",
         "/Library/Sentinel/agent.app/Contents/MacOS/agent",
+        "/private/var/run/x/Library/Developer/CoreSimulator/Profiles/Runtimes/iOS 27.2.simruntime/Contents/Resources/RuntimeRoot/usr/libexec/locationd",
     ] { assert is_mac_installed(path) }
     for path in [
         "/opt/homebrew/bin/node", "/bin/zsh", "/Users/me/Library/Application Support/fnm/v26/bin/node",
         "/Applications/Xcode.app/Contents/Developer/usr/bin/make",
         "/Library/Frameworks/Python.framework/Versions/3.14/Resources/Python.app/Contents/MacOS/Python",
+        "/Users/me/Library/Developer/CoreSimulator/Devices/1D/data/Containers/Bundle/Application/2E/Mine.app/Mine",
         "/Users/me/project/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
     ] { assert !is_mac_installed(path) }
 }

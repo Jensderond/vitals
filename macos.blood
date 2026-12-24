@@ -146,6 +146,8 @@ pub fn is_mac_installed(path: str) -> bool {
     for dir in ["/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/Library/Apple/", "/Library/Developer/PrivateFrameworks/"] {
         if path.starts_with(dir) { return true }
     }
+    // The iOS Simulator runs a whole system of its own, with hundreds of services.
+    if path.contains("/CoreSimulator/Profiles/Runtimes/") { return true }
     // Compilers in Xcode's app and Python, which is an app of its own, run the user's programs.
     if path.contains(".app/Contents/Developer/") || path.contains("/Python.app/") { return false }
     path.contains("/Applications/") || (path.starts_with("/Library/") && path.contains(".app/"))

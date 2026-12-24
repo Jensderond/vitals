@@ -53,6 +53,11 @@ pub struct State {
     pub compact: bool = false
     /// Which design to draw.
     pub look: Look = .Classic
+    /// Whether the look follows the background of the terminal, until the user chooses one.
+    pub follows_terminal: bool = false
+    /// Whether the terminal still has to tell its background. Until then the screen stays empty, so that
+    /// it doesn't start in the wrong look.
+    pub is_waiting: bool = false
     /// Whether the last frame had room for the dashboard.
     priv has_room: bool = false
 }
@@ -190,7 +195,10 @@ pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
             s.refresh()
         }
         .ToggleDashboard => { s.compact = !s.compact }
-        .NextLook => { s.look = s.look.next() }
+        .NextLook => {
+            s.look = s.look.next()
+            s.follows_terminal = false
+        }
         .Open(row) => {
             if row < s.rows.len() {
                 s.select(row)
@@ -241,6 +249,18 @@ pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
 }
 
 pub fn State.on_event(mut s: State, ev: terminal.Event) -> tui.Action {
+    // The answer to what the terminal library asks at the start, and news when the user changes it later.
+    if ev is .Background { light, .. } {
+        s.is_waiting = false
+        if s.follows_terminal { s.look = Look.on_background(light) }
+        return .Redraw
+    }
+    // Every terminal answers this last question, so one that skipped the background doesn't know it.
+    if ev is .DeviceAttrs {
+        s.is_waiting = false
+        return .Redraw
+    }
+    if ev is .Key { .. } { s.is_waiting = false }
     if ev is .Mouse { kind, .. } {
         if kind == terminal.MOUSE_SCROLL_UP { s.move_by(1, true); return .Redraw }
         if kind == terminal.MOUSE_SCROLL_DOWN { s.move_by(1, false); return .Redraw }
@@ -330,6 +350,7 @@ priv fn meter(mut v: tui.View<Msg>, area: Area, ramp: Ramp, label: str, load: u6
 }
 
 pub fn draw(mut s: State, mut v: tui.View<Msg>) {
+    if s.is_waiting { return }
     s.has_room = fits_dashboard(v.cols, v.rows)
     if s.look != .Classic { draw_look(mut s, mut v) } else if s.shows_dashboard(v.cols, v.rows) { draw_dashboard(mut s, mut v) } else {
         let area = Area { cols: v.cols, rows: v.rows }

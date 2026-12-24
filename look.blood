@@ -12,6 +12,9 @@ pub fn Look.next(look: Look) -> Look {
     match look { .Classic => .Chart, .Chart => .Blood, .Blood => .Thermal, .Thermal => .Classic }
 }
 
+/// The look that fits the background of the terminal.
+pub fn Look.on_background(light: bool) -> Look { if light { .Chart } else { .Blood } }
+
 pub fn Look.parse(name: str) -> Option<Look> {
     if name == "classic" { .Some(.Classic) } else if name == "chart" { .Some(.Chart) } else if name == "blood" { .Some(.Blood) } else if name == "thermal" { .Some(.Thermal) } else { .None }
 }

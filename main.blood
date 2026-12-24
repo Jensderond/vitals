@@ -6,7 +6,7 @@ const USAGE: str = """
 
       vitals            live view
       vitals --once     print the top 10 and exit
-      vitals --look X   live view in another design: chart, blood or thermal
+      vitals --look X   live view in one look: chart, blood, thermal or classic
       vitals --update   install the newest version
       vitals --version  show the version
       vitals --help     show this text
@@ -14,17 +14,20 @@ const USAGE: str = """
     Keys: up/down select, enter details, esc back, / search,
     c sort by CPU, m sort by memory, a sort by age,
     g group by app or list processes, x stop the open process,
-    d dashboard or compact view, t next design, q quit.
+    d dashboard or compact view, t next look, q quit.
     You can also tap rows, column titles and the bottom line.
 
     100% CPU is one full core, so an app can go above 100%.
     Sorted by age, the list has only what you started yourself.
+    The look follows your terminal: chart when it is light, blood when it is dark.
 
     """
 
 /// How often the screen checks whether a new sample is due.
 priv const TICK_MS: u64 = 500
 priv const SAMPLE_NS: u64 = 2_000_000_000
+/// How long to wait for the terminal to tell its background, before starting in the dark look.
+priv const ANSWER_NS: u64 = 300_000_000
 
 /// The plain text that `--once` prints.
 pub fn report(s: Sampler) -> str {
@@ -60,7 +63,7 @@ priv fn unsupported(problem: str) -> u8 needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, MacSys, Signals } {
         let args = std.os.args()
-        let look = Look.Classic
+        let chosen: Option<Look> = .None
         if args.len() > 0 {
             if args.len() == 1 && args[0] == "--once" { return run_once() }
             if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
@@ -72,13 +75,13 @@ pub fn main() -> u8 {
                 return try { std.sys.Stdio.write_out("vitals $VERSION\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
             }
             let wanted: Option<Look> = if args.len() == 2 && args[0] == "--look" { Look.parse(args[1]) } else { .None }
-            let .Some(found) = wanted else {
+            if wanted is .None {
                 std.sys.Stdio.eprintln("vitals: unknown option. Try vitals --help.")
                 return 2
             }
-            look = found
+            chosen = wanted
         }
-        let state = State { sampler: Sampler.open(), look }
+        let state = State { sampler: Sampler.open(), look: chosen ?? Look.on_background(false), follows_terminal: chosen is .None, is_waiting: chosen is .None }
         if state.sampler.problem() is .Some(problem) { return unsupported(problem) }
         state.refresh()
         start_update_check()
@@ -91,12 +94,14 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(inbox)
 
         // The first frame has no CPU usage yet, so the second sample comes after one tick.
-        let next_sample = std.sys.Clock.now() + TICK_MS * 1_000_000
+        let started = std.sys.Clock.now()
+        let next_sample = started + TICK_MS * 1_000_000
         let was_on_dashboard = false
         let status = tui.run(
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v =>
                 let now = std.sys.Clock.now()
+                if now - started >= ANSWER_NS { s.is_waiting = false }
                 // Look again soon after stopping a process, to show whether it worked.
                 if s.carry_out_stop() { next_sample = now + TICK_MS * 1_000_000 }
                 let sampled = now >= next_sample

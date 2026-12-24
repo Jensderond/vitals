@@ -155,3 +155,36 @@ test "big figures are as wide as each other" {
         }
     }
 }
+
+test "the look follows the background of the terminal until the user chooses one" {
+    let s = sample_state()
+    s.look = .Blood
+    s.follows_terminal = true
+    s.is_waiting = true
+    let app = tui.TestApp.new<Msg>(100, 30)
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.text().trim().is_empty()
+    assert s.on_event(.Background { light: true, rgb: .Some(0xffffff) }) is .Redraw
+    assert s.look == .Chart && !s.is_waiting
+    app.draw { mut v => draw(mut s, mut v) }
+    assert app.contains("node")
+    // The user switches the system to dark, which some terminals tell without a color.
+    s.on_event(.Background { light: false, rgb: .None })
+    assert s.look == .Blood
+    // A choice stays, whatever the terminal does.
+    press(mut s, 't')
+    assert s.look == .Thermal
+    s.on_event(.Background { light: true, rgb: .None })
+    assert s.look == .Thermal
+}
+
+test "a terminal that doesn't tell its background gets the dark look" {
+    for ev in [terminal.Event.DeviceAttrs, .Key { code: 'c', mods: 0, kind: terminal.KEY_PRESS }] {
+        let s = sample_state()
+        s.look = .Blood
+        s.follows_terminal = true
+        s.is_waiting = true
+        s.on_event(ev)
+        assert !s.is_waiting && s.look == .Blood && s.follows_terminal
+    }
+}

@@ -6,7 +6,7 @@
 namespace vitals
 
 /// The same as `version` in `package.blood`.
-const VERSION: str = "0.3.0"
+const VERSION: str = "0.4.0"
 
 /// The release workflow turns this on. A copy that somebody built must not replace itself.
 const RELEASE: bool = false

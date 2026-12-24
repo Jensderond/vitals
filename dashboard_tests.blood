@@ -13,59 +13,39 @@ priv fn big_state(cores: u64, disks: u64) -> State {
     s
 }
 
-test "the dashboard shows every part at every big size" {
-    for (cols, rows) in [(100u16, 24u16), (101, 25), (140, 45), (217, 60), (400, 120)] {
-        for cores in [1u64, 6, 16, 64, 256] {
-            for disks in [0u64, 1, 4, 30] {
-                let s = big_state(cores, disks)
-                let app = tui.TestApp.new<Msg>(cols, rows)
-                app.draw { mut v => draw(mut s, mut v) }
-                assert app.row(0).starts_with("CPU") && app.row(0).contains("devbox") && app.row(0).contains("2.10 1.90 1.70") && app.row(0).contains("45%")
-                for part in ["MEMORY", "Cached", "Swap", "NETWORK", "received", "sent", "node", "198%", "1.4G", "AGE"] { assert app.contains(part) }
-                assert app.contains("DISKS") == (disks > 0)
-                if disks > 0 { assert app.contains("38.1G/95.4G") }
-                assert app.row(rows.to_u64() - 1).contains("d:compact") && app.row(rows.to_u64() - 1).contains("q:quit")
-                // The details take the place of the list, and the rest stays.
-                s.update(.Open(1))
-                app.draw { mut v => draw(mut s, mut v) }
-                assert app.row(0).starts_with("CPU") && app.contains("NETWORK")
-                assert app.contains("← Back") && app.contains("postgres") && app.contains("244M")
-            }
-        }
-    }
-}
-
 test "the dashboard gives way on a small screen and when asked" {
     let s = big_state(6, 2)
     for (cols, rows) in [(99u16, 40u16), (100, 23), (40, 20)] {
         let app = tui.TestApp.new<Msg>(cols, rows)
         app.draw { mut v => draw(mut s, mut v) }
-        assert !app.contains("NETWORK") && !app.contains("compact")
+        assert !app.contains("DISKS") && !app.contains("compact")
         // Without room the key does nothing, now or on a bigger screen later.
         press(mut s, 'd')
         assert !s.compact
     }
     let app = tui.TestApp.new<Msg>(140, 40)
     app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("NETWORK")
+    assert app.contains("DISKS")
     press(mut s, 'd')
     app.draw { mut v => draw(mut s, mut v) }
-    assert !app.contains("NETWORK") && app.contains("d:dashboard")
+    assert !app.contains("DISKS") && app.contains("d dashboard")
     press(mut s, 'd')
     app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("NETWORK")
+    assert app.contains("DISKS")
 }
 
 test "rows and titles in the dashboard react to taps" {
     let s = big_state(6, 2)
     let app = tui.TestApp.new<Msg>(140, 40)
     app.draw { mut v => draw(mut s, mut v) }
-    // The list starts below the CPU, which takes a quarter of the screen, and ends at the right.
-    let tapped = app.click(131, 10)
+    let title: u16 = 0
+    for i in 0..40 { if app.row(i).contains("COMMAND") { title = i.to_u16() } }
+    // Memory is the column before the last one.
+    let tapped = app.click(129, title)
     assert tapped is .Some(_)
     if tapped is .Some(i) { s.update(app.rt.view.msgs[i]) }
     assert s.sort == .Mem
-    let opened = app.click(80, 11)
+    let opened = app.click(80, title + 1)
     assert opened is .Some(_)
     if opened is .Some(i) { s.update(app.rt.view.msgs[i]) }
     assert s.detail is .Some(_)
@@ -107,16 +87,6 @@ test "names and commands in the dashboard can't control the terminal" {
     let app = tui.TestApp.new<Msg>(160, 40)
     app.draw { mut v => draw(mut s, mut v) }
     assert !app.ansi_str().contains("[2Jevil")
-}
-
-test "graphs put the newest value at the right and scale to the highest" {
-    assert graph([], 100, 3, 1) == ["   "]
-    assert graph([0, 100], 100, 2, 1) == [" ⣸"]
-    assert graph([100, 100, 1, 50], 100, 2, 1) == ["⣿⣠"]
-    // Older values fall off at the left, and values above the maximum are cut off.
-    assert graph([0, 0, 0, 900, 100], 100, 1, 2) == ["⣿", "⣿"]
-    assert graph([0, 0], 0, 1, 1) == ["⣀"]
-    assert graph([1, 2], 100, 0, 0).len() == 0
 }
 
 test "history keeps the newest samples" {
@@ -197,56 +167,13 @@ test "live disks and network make sense on this machine" {
     }
 }
 
-/// How many different text colors a drawn screen has.
-priv fn count_colors(ansi: str) -> u64 {
-    let seen: Set<str> = Set.new()
-    for part in ansi.split("38;2;") {
-        let end = part.find("m") ?? 0
-        if end > 0 && end < 12 { let _ = seen.insert(part[0..end].clone()) }
-    }
-    seen.len()
-}
-
-test "colors change with the load, and stay in range" {
-    let theme = tui.Theme.dark(.Truecolor)
-    for ramp in [Ramp.Load, .Memory, .Cached, .Swap, .Down, .Up] {
-        assert ramp.at(theme, 0) != ramp.at(theme, 500) && ramp.at(theme, 500) != ramp.at(theme, 1000)
-        assert ramp.at(theme, 1000) == ramp.at(theme, 5000)
-        for level in 0..1001 { let _ = ramp.at(theme, level) }
-    }
-    // A quiet machine has differences to show too.
-    assert Ramp.Load.at(theme, 30) != Ramp.Load.at(theme, 150)
-    assert Ramp.Load.at(theme, 500) != Ramp.Load.at(tui.Theme.light(.Truecolor), 500)
-}
-
-test "the dashboard uses many colors, and still works without any" {
-    let s = big_state(6, 3)
-    let app = tui.TestApp.new<Msg>(140, 45)
-    app.draw { mut v => draw(mut s, mut v) }
-    assert count_colors(app.ansi_str()) > 40
-    let mono = tui.TestApp.new_mono<Msg>(140, 45)
-    mono.draw { mut v => draw(mut s, mut v) }
-    assert mono.contains("NETWORK") && mono.contains("198%")
-}
-
-test "bars fill up to their level" {
-    let app = tui.TestApp.new<Msg>(10, 4)
-    app.draw { mut v =>
-        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            for level in [0u64, 500, 550, 9999] { draw_bar(mut v, .Load, level, 10) }
-        }
-    }
-    assert app.row(0) == "░░░░░░░░░░" && app.row(1) == "█████░░░░░"
-    assert app.row(2) == "█████▌░░░░" && app.row(3) == "██████████"
-}
-
 test "the dashboard also tells about a new version" {
     let s = big_state(6, 2)
     s.notice = "v0.2.0 installed, restart to use it"
     for (cols, rows) in [(100u16, 24u16), (140, 45)] {
         let app = tui.TestApp.new<Msg>(cols, rows)
         app.draw { mut v => draw(mut s, mut v) }
-        assert app.row(rows.to_u64() - 2).contains("restart to use it") && app.row(rows.to_u64() - 1).contains("q:quit")
-        assert app.contains("node") && app.contains("NETWORK")
+        assert app.row(rows.to_u64() - 2).contains("restart to use it") && app.row(rows.to_u64() - 1).contains("q quit")
+        assert app.contains("node") && app.contains("DISKS")
     }
 }

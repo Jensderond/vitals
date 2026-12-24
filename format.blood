@@ -56,37 +56,3 @@ pub fn fmt_rate(bytes: u64) -> str { "${fmt_kb((bytes + 1023) / 1024)}/s" }
 pub fn graph_value(values: Vec<u64>, at: u64, columns: u64) -> u64 {
     if at + values.len() < columns { 0 } else { values[at + values.len() - columns] }
 }
-
-/// How many of `dots` to fill in column `at` of a graph, or 0 where there is no value yet.
-priv fn graph_level(values: Vec<u64>, max: u64, dots: u64, at: u64, columns: u64) -> u64 {
-    if at + values.len() < columns { return 0 }
-    let value = std.num.min(graph_value(values, at, columns), max)
-    if max == 0 { 1 } else { std.num.max((value * dots + max - 1) / max, 1) }
-}
-
-/// A graph in braille dots with the newest value at the right, as one string per line. Each character
-/// has two values next to each other and four dots of height. A value above 0 always shows, and so
-/// does 0 itself as the lowest dot, to tell it from the time before the first value.
-pub fn graph(values: Vec<u64>, max: u64, width: u64, height: u64) -> Vec<str> {
-    // From the bottom up, as bits of the character.
-    let left: [u32; 4] = [0x40, 0x04, 0x02, 0x01]
-    let right: [u32; 4] = [0x80, 0x20, 0x10, 0x08]
-    let columns = width * 2
-    let dots = height * 4
-    let levels = [graph_level(values, max, dots, at, columns) for at in 0..columns]
-    let out: Vec<str> = []
-    for line in 0..height {
-        let below = (height - 1 - line) * 4
-        let text = ""
-        for x in 0..width {
-            let bits: u32 = 0
-            for dot in 0..4 {
-                if levels[x * 2] > below + dot { bits |= left[dot] }
-                if levels[x * 2 + 1] > below + dot { bits |= right[dot] }
-            }
-            std.text.push_char(mut text, std.text.Char(if bits == 0 { ' ' } else { 0x2800 + bits }))
-        }
-        out.push(text)
-    }
-    out
-}

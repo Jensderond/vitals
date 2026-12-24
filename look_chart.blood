@@ -14,7 +14,7 @@ priv struct Trace {
 
 /// The dots of a line through `values` in one character, for each character of each line of text.
 pub fn trace(values: Vec<u64>, max: u64, width: u64, height: u64) -> Vec<Vec<u32>> {
-    // From the bottom up, as in `graph`.
+    // The dots of a braille character from the bottom up, as bits.
     let left: [u32; 4] = [0x40, 0x04, 0x02, 0x01]
     let right: [u32; 4] = [0x80, 0x20, 0x10, 0x08]
     let cells: Vec<Vec<u32>> = [[0u32 for _ in 0..width] for _ in 0..height]

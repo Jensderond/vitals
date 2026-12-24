@@ -72,7 +72,6 @@ You can tap apps, column titles, and the bottom line, or use these keys:
 | `x`      | Stop the open process                |
 | `g`      | Group by app or list every process   |
 | `d`      | Switch between dashboard and compact |
-| `t`      | Go to the next look                  |
 | `q`      | Go back or quit                      |
 
 ### Search
@@ -96,24 +95,15 @@ Press `d` for the compact view. This helps when your phone shows only the left
 part of a terminal that was sized for a bigger screen, such as a shared tmux
 session.
 
-### Choose a look
+### Light and dark
 
-Vitals follows your terminal: it opens in `chart` when the background is light
-and in `blood` when it is dark. It also changes along while it is open, if your
-terminal reports the change. A terminal that doesn't tell its background gets
-`blood`.
+Vitals follows your terminal. On a light background it looks like an ECG on
+paper, where red means that something needs attention. On a dark background it
+is the same ECG in blood red, where a filled tile means that, and on a big
+enough screen every core hangs from the line above your apps as a drip.
 
-Press `t` to go to the next look, which stays until you quit. To always start in
-the same look, name it:
-
-```bash
-vitals --look thermal
-```
-
-- **`chart`** — An ECG on paper, where red means that something needs attention
-- **`blood`** — The same ECG at night, with a drip for each core
-- **`thermal`** — A heat camera, with a heat map of every core over time
-- **`classic`** — The colorful look of version 0.2.0 and older
+The colors also change while Vitals is open, if your terminal reports the
+change. A terminal that doesn't tell its background gets the dark colors.
 
 ### Close what you forgot about
 

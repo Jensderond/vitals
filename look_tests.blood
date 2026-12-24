@@ -1,20 +1,19 @@
 namespace vitals
 
-priv const NEW_LOOKS: [Look; 3] = [.Chart, .Blood, .Thermal]
+priv const LOOKS: [Look; 2] = [.Chart, .Blood]
 
 priv fn look_state(look: Look, cores: u64, disks: u64) -> State {
     let s = big_state(cores, disks)
     s.look = look
     s.sampler.mem_history = s.sampler.cpu_history.clone()
-    s.sampler.core_history = [s.sampler.cpu_history.clone() for _ in 0..cores]
     s
 }
 
 test "every look has the same figures at every big size" {
-    for look in NEW_LOOKS {
-        for (cols, rows) in [(100u16, 24u16), (101, 25), (124, 32), (140, 45), (400, 120)] {
-            for cores in [1u64, 6, 64, 256] {
-                for disks in [0u64, 1, 30] {
+    for look in LOOKS {
+        for (cols, rows) in [(100u16, 24u16), (101, 25), (124, 32), (140, 45), (217, 60), (400, 120)] {
+            for cores in [1u64, 6, 16, 64, 256] {
+                for disks in [0u64, 1, 4, 30] {
                     let s = look_state(look, cores, disks)
                     let app = tui.TestApp.new<Msg>(cols, rows)
                     app.draw { mut v => draw(mut s, mut v) }
@@ -31,7 +30,7 @@ test "every look has the same figures at every big size" {
 }
 
 test "every look fits on every phone" {
-    for look in NEW_LOOKS {
+    for look in LOOKS {
         for cols in [24u16, 30, 36, 40, 45, 60, 100] {
             for rows in [5u16, 8, 11, 12, 15, 16, 20, 40] {
                 let s = look_state(look, 6, 2)
@@ -56,7 +55,7 @@ test "every look fits on every phone" {
 }
 
 test "tapping the same spot twice never confirms a stop in any look" {
-    for look in NEW_LOOKS {
+    for look in LOOKS {
         let asked: u64 = 0
         for (cols, rows) in [(24u16, 8u16), (40, 11), (40, 17), (44, 22), (100, 24), (140, 45)] {
             let app = tui.TestApp.new<Msg>(cols, rows)
@@ -86,7 +85,7 @@ test "tapping the same spot twice never confirms a stop in any look" {
 }
 
 test "names and commands can't control the terminal in any look" {
-    for look in NEW_LOOKS {
+    for look in LOOKS {
         for compact in [false, true] {
             let s = look_state(look, 6, 1)
             s.compact = compact
@@ -106,7 +105,7 @@ test "names and commands can't control the terminal in any look" {
 }
 
 test "every look works without colors and before the first figures" {
-    for look in NEW_LOOKS {
+    for look in LOOKS {
         let s = look_state(look, 6, 2)
         let mono = tui.TestApp.new_mono<Msg>(140, 45)
         mono.draw { mut v => draw(mut s, mut v) }
@@ -118,15 +117,6 @@ test "every look works without colors and before the first figures" {
         app.draw { mut v => draw(mut fresh, mut v) }
         assert app.contains("...") && app.contains("node")
     }
-}
-
-test "t goes through all looks and back" {
-    let s = sample_state()
-    for look in [Look.Chart, .Blood, .Thermal, .Classic] {
-        press(mut s, 't')
-        assert s.look == look
-    }
-    assert Look.parse("blood") is .Some(.Blood) && Look.parse("nope") is .None
 }
 
 test "every core has a drip, and a busy one is longer" {
@@ -156,10 +146,9 @@ test "big figures are as wide as each other" {
     }
 }
 
-test "the look follows the background of the terminal until the user chooses one" {
+test "the look follows the background of the terminal" {
     let s = sample_state()
     s.look = .Blood
-    s.follows_terminal = true
     s.is_waiting = true
     let app = tui.TestApp.new<Msg>(100, 30)
     app.draw { mut v => draw(mut s, mut v) }
@@ -171,20 +160,14 @@ test "the look follows the background of the terminal until the user chooses one
     // The user switches the system to dark, which some terminals tell without a color.
     s.on_event(.Background { light: false, rgb: .None })
     assert s.look == .Blood
-    // A choice stays, whatever the terminal does.
-    press(mut s, 't')
-    assert s.look == .Thermal
-    s.on_event(.Background { light: true, rgb: .None })
-    assert s.look == .Thermal
 }
 
 test "a terminal that doesn't tell its background gets the dark look" {
     for ev in [terminal.Event.DeviceAttrs, .Key { code: 'c', mods: 0, kind: terminal.KEY_PRESS }] {
         let s = sample_state()
         s.look = .Blood
-        s.follows_terminal = true
-        s.is_waiting = true
+            s.is_waiting = true
         s.on_event(ev)
-        assert !s.is_waiting && s.look == .Blood && s.follows_terminal
+        assert !s.is_waiting && s.look == .Blood
     }
 }

@@ -69,8 +69,6 @@ pub struct Sampler {
     /// Permille of all cores and of all memory for each sample, the newest last.
     pub cpu_history: Vec<u64> = []
     pub mem_history: Vec<u64> = []
-    /// The same for each core on its own.
-    pub core_history: Vec<Vec<u64>> = []
     pub traffic: Traffic = Traffic {}
     /// Bytes per second for each sample, the newest last.
     pub down_history: Vec<u64> = []
@@ -160,11 +158,7 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
     s.uptime = r.uptime
     s.host = r.host.clone()
     s.ready = had_previous
-    if had_previous {
-        add_sample(mut s.cpu_history, s.cpu)
-        if s.core_history.len() != s.cores.len() { s.core_history = [[] for _ in s.cores] }
-        for i in 0..s.cores.len() { add_sample(mut s.core_history[i], s.cores[i]) }
-    }
+    if had_previous { add_sample(mut s.cpu_history, s.cpu) }
     add_sample(mut s.mem_history, permille(s.memory.used_kb(), s.memory.total_kb))
 }
 

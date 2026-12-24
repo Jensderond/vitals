@@ -184,7 +184,7 @@ test "figures stay on the left of a very wide terminal in the compact view" {
     assert seen
     s.update(.Open(1))
     app.draw { mut v => draw(mut s, mut v) }
-    assert app.contains("    3%   244M 11")
+    assert app.contains("     3%    244M 11")
 }
 
 test "a long command scrolls and an app that stopped says so" {

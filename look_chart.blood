@@ -135,8 +135,8 @@ priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
     v.row(lead(net_rows)) { mut v =>
         v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "NET", [Trace { history: s.sampler.down_history.clone(), max: peak, ink: skin.ink }, Trace { history: s.sampler.up_history.clone(), max: peak, ink: skin.second }], width, net_rows, cpu_rows + mem_rows) }
         v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
-            v.text("↓ ${latest_rate(s.sampler.down_history)}", .{ bold: true, foreground: skin.ink })
-            v.text("↑ ${latest_rate(s.sampler.up_history)}", .{ bold: true, foreground: skin.second })
+            v.text("↓ ${rate_text(s.sampler.down)}", .{ bold: true, foreground: skin.ink })
+            v.text("↑ ${rate_text(s.sampler.up)}", .{ bold: true, foreground: skin.second })
             if net_rows >= 4 { v.text("${fmt_kb(s.sampler.traffic.received / 1024)} in, ${fmt_kb(s.sampler.traffic.sent / 1024)} out", .{ foreground: skin.soft }) }
         }
     }

@@ -159,11 +159,34 @@ test "live disks and network make sense on this machine" {
         s.sample_devices(1_000_000_000)
         // Too soon after the last one to say anything about the rate.
         s.sample_devices(1_100_000_000)
-        assert s.down_history.len() == 0
+        assert s.down is .None && s.up is .None
         s.sample_devices(3_000_000_000)
-        assert s.down_history.len() == 1 && s.up_history.len() == 1
+        assert s.down is .Some(_) && s.up is .Some(_)
         assert s.disks.len() > 0 && s.traffic.received > 0 && s.traffic.sent > 0
         for disk in s.disks { assert disk.mount.starts_with("/") && disk.used_kb <= disk.total_kb }
+    }
+}
+
+test "the graphs move without touching the list or the figures" {
+    provide { std.sys.Host, MacSys } {
+        let s = Sampler.open()
+        assert s.cpu_history.len() == 0 && s.mem_history.len() == 0 && s.down_history.len() == 0
+        s.sample_devices(1_000_000_000)
+        s.sample_devices(3_000_000_000)
+        let procs = s.procs.len()
+        let started = std.sys.Clock.now()
+        for i in 1..4 {
+            std.sys.Clock.sleep(std.time.millis(50))
+            s.sample_graphs(started + i * 500_000_000, true)
+            assert s.cpu_history.len() == i && s.mem_history.len() == i
+            assert s.down_history.len() == i && s.up_history.len() == i
+        }
+        for i in 0..3 { assert s.cpu_history[i] <= 1000 && s.mem_history[i] > 0 && s.mem_history[i] <= 1000 }
+        // Only `sample` tells the usage in figures, and there was no second one.
+        assert !s.ready && s.cpu == 0 && s.procs.len() == procs
+        // Away from the dashboard nobody sees the network.
+        s.sample_graphs(started + 2_000_000_000, false)
+        assert s.cpu_history.len() == 4 && s.down_history.len() == 3
     }
 }
 

@@ -22,9 +22,13 @@ const USAGE: str = """
 
     """
 
-/// How often the screen checks whether a new sample is due.
+/// How often the graphs move, and the screen checks whether a new sample is due.
 priv const TICK_MS: u64 = 500
+priv const TICK_NS: u64 = TICK_MS * 1_000_000
+/// How often the list and the figures change. Any faster, and rows move away while you reach for them.
 priv const SAMPLE_NS: u64 = 2_000_000_000
+/// A tick can come slightly early. Waiting for the next one would leave a gap in the graphs.
+priv const EARLY_NS: u64 = 20_000_000
 /// How long to wait for the terminal to tell its background, before starting in the dark look.
 priv const ANSWER_NS: u64 = 300_000_000
 
@@ -89,7 +93,8 @@ pub fn main() -> u8 {
 
         // The first frame has no CPU usage yet, so the second sample comes after one tick.
         let started = std.sys.Clock.now()
-        let next_sample = started + TICK_MS * 1_000_000
+        let next_sample = started + TICK_NS
+        let next_graph = started + TICK_NS
         let was_on_dashboard = false
         let status = tui.run(
             mut rt, mut state, config, wake, inbox,
@@ -97,8 +102,14 @@ pub fn main() -> u8 {
                 let now = std.sys.Clock.now()
                 if now - started >= ANSWER_NS { s.is_waiting = false }
                 // Look again soon after stopping a process, to show whether it worked.
-                if s.carry_out_stop() { next_sample = now + TICK_MS * 1_000_000 }
-                let sampled = now >= next_sample
+                if s.carry_out_stop() { next_sample = now + TICK_NS }
+                let on_dashboard = s.shows_dashboard(v.cols, v.rows)
+                // Before the list, which can take a while to read, to keep the graphs even.
+                if now + EARLY_NS >= next_graph {
+                    next_graph = now + TICK_NS
+                    s.sampler.sample_graphs(now, on_dashboard)
+                }
+                let sampled = now + EARLY_NS >= next_sample
                 if sampled {
                     next_sample = now + SAMPLE_NS
                     s.sampler.sample()
@@ -106,7 +117,6 @@ pub fn main() -> u8 {
                     s.notice = update_notice()
                 }
                 // The dashboard needs more figures, and gets them as soon as it opens.
-                let on_dashboard = s.shows_dashboard(v.cols, v.rows)
                 if on_dashboard && (sampled || !was_on_dashboard) { s.sampler.sample_devices(std.sys.Clock.now()) }
                 was_on_dashboard = on_dashboard
                 draw(mut s, mut v)

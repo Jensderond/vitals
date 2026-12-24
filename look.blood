@@ -132,7 +132,7 @@ priv fn peak_of(history: Vec<u64>, count: u64, least: u64) -> u64 {
     peak
 }
 
-priv fn latest_rate(history: Vec<u64>) -> str { if history.len() > 0 { fmt_rate(history[history.len() - 1]) } else { "..." } }
+priv fn rate_text(rate: Option<u64>) -> str { if rate is .Some(bytes) { fmt_rate(bytes) } else { "..." } }
 
 /// From here on, `Chart` and `Blood` make a figure stand out: most of one core, a tenth of all memory, most of the
 /// machine, and a disk that is almost full.

@@ -153,7 +153,7 @@ pub fn is_mac_installed(path: str) -> bool {
     path.contains("/Applications/") || (path.starts_with("/Library/") && path.contains(".app/"))
 }
 
-priv fn read_core_ticks(mut ports: MachPorts) -> Vec<CpuTicks> needs { MacSys } {
+pub fn read_core_ticks(mut ports: MachPorts) -> Vec<CpuTicks> needs { MacSys } {
     if !(std.os.target() is .MacOs) { return [] }
     if ports.task == 0 { ports = MachPorts { host: MacSys.host_port(), task: MacSys.task_port() } }
     let cores: u32 = 0

@@ -66,17 +66,25 @@ pub struct Sampler {
     pub uptime: u64 = 0
     pub host: str = ""
     pub procs: Vec<Proc> = []
-    /// Permille of all cores and of all memory for each sample, the newest last.
+    /// Permille of all cores and of all memory for each graph sample, the newest last.
     pub cpu_history: Vec<u64> = []
     pub mem_history: Vec<u64> = []
     pub traffic: Traffic = Traffic {}
-    /// Bytes per second for each sample, the newest last.
+    /// Bytes per second between the last two readings of the network, once there are two.
+    pub down: Option<u64> = .None
+    pub up: Option<u64> = .None
+    /// Bytes per second for each graph sample, the newest last.
     pub down_history: Vec<u64> = []
     pub up_history: Vec<u64> = []
     pub disks: Vec<Disk> = []
     priv traffic_at: u64 = 0
     priv disks_at: u64 = 0
     priv ticks: Vec<CpuTicks> = []
+    /// What the last graph sample saw. The graphs have a pace of their own, so they can't share
+    /// the readings behind the figures.
+    priv graph_ticks: Vec<CpuTicks> = []
+    priv graph_traffic: Traffic = Traffic {}
+    priv graph_traffic_at: u64 = 0
     priv clock: u64 = 0
     priv mach: MachPorts = MachPorts {}
     priv footprints: Footprints = Footprints {}
@@ -85,6 +93,7 @@ pub struct Sampler {
 pub fn Sampler.open() -> Sampler needs { std.sys.Fs, std.sys.Process, std.sys.Clock, MacSys } {
     let s = Sampler {}
     s.sample()
+    s.sample_graphs(std.sys.Clock.now(), true)
     s
 }
 
@@ -158,8 +167,37 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
     s.uptime = r.uptime
     s.host = r.host.clone()
     s.ready = had_previous
-    if had_previous { add_sample(mut s.cpu_history, s.cpu) }
-    add_sample(mut s.mem_history, permille(s.memory.used_kb(), s.memory.total_kb))
+}
+
+/// Adds one point to each graph. This happens more often than `sample`, so it reads only what is
+/// cheap and never looks at the processes. `now` is in nanoseconds.
+///
+/// On macOS the memory and the network come from programs that take too long to run this often, so
+/// there the graphs repeat what `sample` and `sample_devices` found last.
+pub fn Sampler.sample_graphs(mut s: Sampler, now: u64, with_network: bool) needs { std.sys.Fs, MacSys } {
+    let is_mac = std.os.target() is .MacOs
+    let ticks = if is_mac { read_core_ticks(mut s.mach) } else { parse_cpu(read_or_empty("/proc/stat")) }
+    // All graphs start together, so that one column is the same moment in each.
+    if s.graph_ticks.len() > 0 && s.graph_ticks.len() == ticks.len() {
+        let memory = if is_mac { s.memory } else { parse_memory(read_or_empty("/proc/meminfo")) }
+        add_sample(mut s.cpu_history, usage(s.graph_ticks[0], ticks[0]))
+        add_sample(mut s.mem_history, permille(memory.used_kb(), memory.total_kb))
+    }
+    s.graph_ticks = ticks
+    if !with_network { return }
+    if is_mac {
+        if s.down is .Some(down) { add_sample(mut s.down_history, down) }
+        if s.up is .Some(up) { add_sample(mut s.up_history, up) }
+        return
+    }
+    let traffic = parse_net_dev(read_or_empty("/proc/net/dev"))
+    if s.graph_traffic_at > 0 {
+        let elapsed_ms = now.saturating_sub(s.graph_traffic_at) / 1_000_000
+        add_sample(mut s.down_history, rate(s.graph_traffic.received, traffic.received, elapsed_ms))
+        add_sample(mut s.up_history, rate(s.graph_traffic.sent, traffic.sent, elapsed_ms))
+    }
+    s.graph_traffic = traffic
+    s.graph_traffic_at = now
 }
 
 /// How many samples a graph can go back. It draws two in each column, so this fills a wide screen.
@@ -185,8 +223,8 @@ pub fn Sampler.sample_devices(mut s: Sampler, now: u64) needs { std.sys.Fs, std.
     if s.traffic_at == 0 || elapsed_ms >= MIN_RATE_MS {
         let traffic = read_traffic()
         if s.traffic_at > 0 {
-            add_sample(mut s.down_history, rate(s.traffic.received, traffic.received, elapsed_ms))
-            add_sample(mut s.up_history, rate(s.traffic.sent, traffic.sent, elapsed_ms))
+            s.down = .Some(rate(s.traffic.received, traffic.received, elapsed_ms))
+            s.up = .Some(rate(s.traffic.sent, traffic.sent, elapsed_ms))
         }
         s.traffic = traffic
         s.traffic_at = now

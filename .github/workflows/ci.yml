@@ -38,6 +38,11 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood test
+      # Only these builds update themselves.
+      - name: Mark as a release
+        run: |
+          sed -i.bak 's/^const RELEASE: bool = false$/const RELEASE: bool = true/' update.blood
+          grep -q '^const RELEASE: bool = true$' update.blood
       - name: Build for macOS
         if: runner.os == 'macOS'
         run: blood build -o ./vitals
@@ -89,5 +94,7 @@ jobs:
       - name: Publish
         run: |
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          # An update runs the install script of the release that it installs.
+          cp install.sh dist
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
           gh release create "$TAG" dist/* --verify-tag --title "$TAG" --notes-from-tag

@@ -1,0 +1,50 @@
+namespace vitals
+
+priv fn version(text: str) -> Version { Version.parse(text) ?? Version { major: 0, minor: 0, patch: 0 } }
+
+test "versions compare by number" {
+    assert version("0.10.0").is_newer(version("0.9.9"))
+    assert version("1.0.0").is_newer(version("0.99.99"))
+    assert version("0.1.2").is_newer(version("0.1.1"))
+    assert !version("0.1.0").is_newer(version("0.1.0")) && !version("0.1.9").is_newer(version("0.2.0"))
+    assert version("0.10.2").text() == "0.10.2"
+}
+
+test "only plain versions count" {
+    for text in ["", "1.2", "1.2.3.4", "1.2.x", "v1.2.3", "1.2.3-beta", "1..3", "1.2.3;rm", "1.2.99999999", "-1.2.3"] {
+        assert Version.parse(text) is .None
+    }
+}
+
+test "the newest version comes from the address of this project's release" {
+    assert version_in_address("https://github.com/Jensderond/vitals/releases/tag/v0.2.0\n") == .Some(version("0.2.0"))
+    // Without any release, GitHub leads to the list.
+    assert version_in_address("https://github.com/Jensderond/vitals/releases") is .None
+    assert version_in_address("https://example.com/Jensderond/vitals/releases/tag/v9.0.0") is .None
+    assert version_in_address("") is .None
+}
+
+test "the last check survives a round trip and a broken file means never" {
+    let check = LastCheck { at: 1_766_570_000, installed: true, version: version("0.2.0") }
+    assert LastCheck.parse(check.text()) == check
+    assert LastCheck.parse("") == LastCheck {} && LastCheck.parse("12 installed") == LastCheck {}
+    assert LastCheck {}.is_due(1_766_570_000)
+    assert !check.is_due(check.at + 3599) && check.is_due(check.at + 3600)
+    assert check.is_due(check.at - 1)
+}
+
+test "the notice is only about a newer version, and fits a phone" {
+    let check = LastCheck { at: 5, installed: true, version: version("0.2.0") }
+    assert check.notice(version("0.1.0")) == "v0.2.0 installed, restart to use it"
+    assert check.notice(version("0.2.0")) == "" && LastCheck {}.notice(version("0.1.0")) == ""
+    let found = LastCheck { at: 5, installed: false, version: version("0.2.0") }
+    assert found.notice(version("0.1.0")).contains("--update")
+    let s = sample_state()
+    s.notice = check.notice(version("0.1.0"))
+    for rows in [12u16, 20, 40] {
+        let app = tui.TestApp.new<Msg>(40, rows)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert app.contains("restart to use it") && app.row(rows.to_u64() - 1).contains("quit")
+        assert app.contains("node")
+    }
+}

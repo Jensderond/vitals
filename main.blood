@@ -1,14 +1,12 @@
 /// Entry point: `vitals` opens the live screen and `vitals --once` prints one reading.
 namespace vitals
 
-/// The same as `version` in `package.blood`.
-const VERSION: str = "0.1.0"
-
 const USAGE: str = """
     vitals: what is using your CPU and memory, on a small screen
 
       vitals            live view
       vitals --once     print the top 10 and exit
+      vitals --update   install the newest version
       vitals --version  show the version
       vitals --help     show this text
 
@@ -65,6 +63,8 @@ pub fn main() -> u8 {
             if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
                 return try { std.sys.Stdio.write_out(USAGE)?; 0 } catch { std.sys.IoError { .. } => 1 }
             }
+            if args.len() == 1 && args[0] == "--update" { return update_now() }
+            if args.len() == 1 && args[0] == "--update-quietly" { return update_quietly() }
             if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
                 return try { std.sys.Stdio.write_out("vitals $VERSION\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
             }
@@ -74,6 +74,7 @@ pub fn main() -> u8 {
         let state = State { sampler: Sampler.open() }
         if state.sampler.problem() is .Some(problem) { return unsupported(problem) }
         state.refresh()
+        start_update_check()
 
         let config = tui.RunConfig { title: "vitals", tick_ms: TICK_MS }
         let rt = tui.Runtime.new<Msg>(40, 20, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
@@ -94,6 +95,7 @@ pub fn main() -> u8 {
                     next_sample = now + SAMPLE_NS
                     s.sampler.sample()
                     s.after_sample()
+                    s.notice = update_notice()
                 }
                 draw(mut s, mut v)
             },

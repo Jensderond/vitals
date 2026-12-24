@@ -1,0 +1,183 @@
+/// Keeps an installed copy of vitals up to date.
+///
+/// The live view starts this program a second time in the background, with `--update-quietly`. That
+/// one checks for a release, installs it and writes down how it went, which the live view shows. So
+/// a slow network never holds up the screen.
+namespace vitals
+
+/// The same as `version` in `package.blood`.
+const VERSION: str = "0.1.0"
+
+/// The release workflow turns this on. A copy that somebody built must not replace itself.
+const RELEASE: bool = false
+
+priv const RELEASES: str = "https://github.com/Jensderond/vitals/releases"
+priv const SECONDS_BETWEEN_CHECKS: u64 = 3600
+
+@derive(Copy, Eq, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+/// Reads `1.2.3` and nothing else, because the text ends up in web addresses and on the screen.
+pub fn Version.parse(text: str) -> Option<Version> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let numbers: Vec<u64> = []
+    for part in parts {
+        if part.len() == 0 || part.len() > 6 { return .None }
+        let bytes: [u8] = part
+        for c in bytes { if c < '0' || c > '9' { return .None } }
+        numbers.push(std.num.parse_u64(part) ?? 0)
+    }
+    .Some(Version { major: numbers[0], minor: numbers[1], patch: numbers[2] })
+}
+
+pub fn Version.text(v: Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
+
+pub fn Version.is_newer(v: Version, than: Version) -> bool {
+    if v.major != than.major { return v.major > than.major }
+    if v.minor != than.minor { return v.minor > than.minor }
+    v.patch > than.patch
+}
+
+priv fn own_version() -> Version { Version.parse(VERSION) ?? Version { major: 0, minor: 0, patch: 0 } }
+
+/// The version in the address that `releases/latest` leads to.
+pub fn version_in_address(address: str) -> Option<Version> {
+    let text = address.trim()
+    let tag = "$RELEASES/tag/v"
+    if text.starts_with(tag) { Version.parse(text[tag.len()..text.len()].clone()) } else { .None }
+}
+
+/// How the last check went. It is kept in a file with one line, such as `1766570000 installed 0.2.0`.
+@derive(Copy, Eq, Show)
+pub struct LastCheck {
+    /// In Unix seconds.
+    pub at: u64 = 0
+    pub installed: bool = false
+    pub version: Version = Version { major: 0, minor: 0, patch: 0 }
+}
+
+pub fn LastCheck.parse(text: str) -> LastCheck {
+    let words = std.text.split_whitespace(text)
+    if words.len() != 3 { return LastCheck {} }
+    let .Some(version) = Version.parse(words[2]) else { return LastCheck {} }
+    LastCheck { at: std.num.parse_u64(words[0]) ?? 0, installed: words[1] == "installed", version }
+}
+
+pub fn LastCheck.text(c: LastCheck) -> str { "${c.at} ${if c.installed { "installed" } else { "found" }} ${c.version.text()}\n" }
+
+/// Whether it is time to check again. A time in the future means that the clock was wrong.
+pub fn LastCheck.is_due(c: LastCheck, now: u64) -> bool { c.at > now || now - c.at >= SECONDS_BETWEEN_CHECKS }
+
+/// What the live view says about it, or `""`.
+pub fn LastCheck.notice(c: LastCheck, running: Version) -> str {
+    if !c.version.is_newer(running) { return "" }
+    if c.installed { "v${c.version.text()} installed, restart to use it" } else { "v${c.version.text()} is out: vitals --update" }
+}
+
+priv fn check_file() -> Option<str> needs { std.sys.Env } {
+    match std.sys.cache_dir() { .Some(dir) => .Some("$dir/vitals/update"), .None => .None }
+}
+
+priv fn last_check() -> LastCheck needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = check_file() else { return LastCheck {} }
+    LastCheck.parse(std.sys.Fs.read_text(path) ?? "")
+}
+
+priv fn remember(check: LastCheck) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = check_file() else { return }
+    // Without this file the next start checks again, which does no harm.
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+        std.sys.write_text(path, check.text())?
+    } catch { std.sys.IoError { .. } => {}, std.NotFound { .. } => {} }
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } { std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000 }
+
+priv fn succeeded(out: std.sys.BytesOutput) -> bool { out.status == (std.sys.Exit.Code { code: 0 }) }
+
+/// What a program prints, or nothing when it fails. It gets the user's environment, for proxies.
+priv fn output_of(argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    let done = (try std.sys.run_bytes(cmd, 1_000_000)).ok()
+    match done {
+        .Some(out) => if succeeded(out) && !out.truncated { .Some(std.text.from_utf8_lossy(out.stdout)) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn newest_version() -> Option<Version> needs { std.sys.Process } {
+    let address = output_of(["curl", "-fsSLI", "--proto", "=https", "--max-time", "15", "-o", "/dev/null", "-w", "%{url_effective}", "$RELEASES/latest"].to_vec())
+    match address { .Some(text) => version_in_address(text), .None => .None }
+}
+
+/// The file that this program runs from, without links.
+priv fn own_path() -> str needs { std.sys.Fs, std.os.Libc } {
+    let path = std.os.self_path() ?? ""
+    std.sys.Fs.resolve(path) ?? path
+}
+
+/// Runs the install script of that release, which checks the download and puts it in the place of
+/// the running program.
+priv fn install(version: Version, quietly: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let path = own_path()
+    // The script always writes a file with the name `vitals`.
+    if !path.ends_with("/vitals") { return false }
+    let dir = path[0..path.len() - "/vitals".len()].clone()
+    let tag = "v${version.text()}"
+    let .Some(script) = output_of(["curl", "-fsSL", "--proto", "=https", "--max-time", "30", "$RELEASES/download/$tag/install.sh"].to_vec()) else { return false }
+    let cmd = std.sys.argv_command(["/usr/bin/env", "VITALS_VERSION=$tag", "VITALS_DIR=$dir", "/bin/sh", "-c", script].to_vec())
+    cmd.stdout = if quietly { .Null } else { .Inherit }
+    cmd.stderr = if quietly { .Null } else { .Inherit }
+    let done = (try std.sys.run_bytes(cmd, 0)).ok()
+    if done is .Some(out) { succeeded(out) } else { false }
+}
+
+/// `--update-quietly`: checks, installs and writes down the result.
+pub fn update_quietly() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !RELEASE { return 1 }
+    let .Some(version) = newest_version() else { return 1 }
+    let installed = version.is_newer(own_version()) && install(version, true)
+    remember(LastCheck { at: unix_now(), installed, version })
+    0
+}
+
+/// `--update`: the same, for somebody who is watching.
+pub fn update_now() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    if !RELEASE {
+        std.sys.Stdio.eprintln("vitals: this copy was built from source. Update it with git pull and blood build.")
+        return 1
+    }
+    let .Some(version) = newest_version() else {
+        std.sys.Stdio.eprintln("vitals: can't reach GitHub to look for a new version.")
+        return 1
+    }
+    if !version.is_newer(own_version()) {
+        remember(LastCheck { at: unix_now(), installed: false, version })
+        return try { std.sys.Stdio.write_out("vitals $VERSION is the newest version.\n")?; 0 } catch { std.sys.IoError { .. } => 1 }
+    }
+    let installed = install(version, false)
+    remember(LastCheck { at: unix_now(), installed, version })
+    if installed { return 0 }
+    std.sys.Stdio.eprintln("vitals: could not install version ${version.text()} in the place of ${own_path()}.")
+    1
+}
+
+/// Starts `--update-quietly` when it is time for a check, and doesn't wait for it.
+pub fn start_update_check() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    if !RELEASE || std.sys.Env.var_non_empty("VITALS_NO_UPDATE") is .Some(_) { return }
+    if !last_check().is_due(unix_now()) { return }
+    // The shell ends at once and leaves the rest running, also when this terminal closes.
+    let _ = output_of(["/bin/sh", "-c", "nohup \"$0\" --update-quietly </dev/null >/dev/null 2>&1 &", own_path()].to_vec())
+}
+
+pub fn update_notice() -> str needs { std.sys.Env, std.sys.Fs } {
+    if RELEASE { last_check().notice(own_version()) } else { "" }
+}

@@ -27,20 +27,23 @@ main() {
   url=https://github.com/Jensderond/vitals/releases/$release
 
   tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT
+  new=$dir/.vitals.$$
+  trap 'rm -rf "$tmp" "$new"' EXIT
   for file in "$name.tar.gz" SHA256SUMS; do
-    curl -fsSL --proto '=https' -o "$tmp/$file" "$url/$file" || die "could not download $url/$file"
+    curl -fsSL --proto '=https' --connect-timeout 15 --max-time 300 -o "$tmp/$file" "$url/$file" || die "could not download $url/$file"
   done
   want=$(awk -v file="$name.tar.gz" '$2 == file { print $1 }' "$tmp/SHA256SUMS")
   [ -n "$want" ] && [ "$(sha256 "$tmp/$name.tar.gz")" = "$want" ] || die "the download is damaged, please try again"
 
   tar -xzf "$tmp/$name.tar.gz" -C "$tmp"
   mkdir -p "$dir"
+  cp "$tmp/$name/vitals" "$new"
+  chmod 755 "$new"
+  # Keep the old version unless the new one works here.
+  version=$("$new" --version) || die "the new version doesn't run on this system"
   # Moving within one directory replaces a running or linked vitals safely.
-  cp "$tmp/$name/vitals" "$dir/.vitals.new"
-  chmod 755 "$dir/.vitals.new"
-  mv -f "$dir/.vitals.new" "$dir/vitals"
-  printf 'Installed %s in %s\n' "$("$dir/vitals" --version)" "$dir"
+  mv -f "$new" "$dir/vitals"
+  printf 'Installed %s in %s\n' "$version" "$dir"
   case ":$PATH:" in
     *":$dir:"*) ;;
     *) printf 'Add it to your PATH, for example in ~/.profile or ~/.zshrc:\n\n  export PATH="%s:$PATH"\n' "$dir" ;;

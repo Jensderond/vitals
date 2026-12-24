@@ -36,6 +36,8 @@ pub struct State {
     pub detail_pid: u64 = 0
     priv detail_start: u64 = 0
     pub stop: Stop = .Idle
+    /// A line above the bottom of the list, about a new version.
+    pub notice: str = ""
     /// How many list rows fitted in the last frame, for paging.
     pub page: u64 = 1
 }
@@ -315,7 +317,8 @@ priv const NARROW: u16 = 32
 priv fn draw_list(mut s: State, mut v: tui.View<Msg>) {
     let theme = v.theme()
     let has_footer = v.rows >= 12
-    let used = draw_overview(s, mut v) + 1 + (if has_footer { 1 } else { 0 })
+    let has_notice = has_footer && s.notice.len() > 0
+    let used = draw_overview(s, mut v) + 1 + (if has_footer { 1 } else { 0 }) + (if has_notice { 1 } else { 0 })
     let page = std.num.max(v.rows.to_u64().saturating_sub(used), 1)
     s.page = page
     // Keep the selection on screen, and don't leave empty lines below a list that could fill them.
@@ -352,6 +355,7 @@ priv fn draw_list(mut s: State, mut v: tui.View<Msg>) {
             v.on_click(.Open(i))
         }
     }
+    if has_notice { v.text(s.notice, .{ width: .Fill, foreground: theme.accent.foreground }) }
     if has_footer {
         v.row(CAPPED_LINE) { mut v =>
             hint(mut v, "c", "cpu", .SortBy(.Cpu))

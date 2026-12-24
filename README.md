@@ -39,11 +39,11 @@ MEM ██▎░░░░░░░░░░░░░░░░░░░░░░�
 ## Installation
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Jensderond/vitals/master/install.sh | sh
+curl -fsSL https://github.com/Jensderond/vitals/releases/latest/download/install.sh | sh
 ```
 
-This puts one file, `vitals`, in `~/.local/bin`. Run it again to update, and
-delete the file to uninstall. Set `VITALS_DIR` to install somewhere else.
+This puts one file, `vitals`, in `~/.local/bin`. Delete that file to uninstall.
+Set `VITALS_DIR` to install somewhere else.
 
 It works on:
 
@@ -55,6 +55,16 @@ You can also get the files from the
 [releases](https://github.com/Jensderond/vitals/releases). Apple hasn't notarized
 the macOS version, so macOS can block it when you download it with a browser. The
 command above doesn't have that problem.
+
+### Updates
+
+Vitals keeps itself up to date. When you open the live view, it asks GitHub for the
+newest version, at most once an hour. It downloads a new version in the background
+and says so on the screen, and you get it the next time you start Vitals.
+
+Run `vitals --update` to update right away. Set the environment variable
+`VITALS_NO_UPDATE=1` to turn off the automatic updates. A copy that you built from
+source never updates itself.
 
 ## Usage
 
@@ -115,7 +125,7 @@ blood check
 blood test
 ```
 
-To release a version, change it in `package.blood` and `main.blood`, and push a
+To release a version, change it in `package.blood` and `update.blood`, and push a
 tag such as `v0.1.0` with the release notes as its message.
 
 ## License

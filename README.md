@@ -129,7 +129,8 @@ the figures that Activity Monitor shows. For processes of other users, such as
 `WindowServer`, those figures are up to 10 seconds old.
 
 Network figures leave out containers and VPNs, because their traffic also goes
-through a real network card. Disks leave out network drives.
+through a real network card. Disks leave out network drives and the
+simulators of Xcode.
 
 ## Building from source
 

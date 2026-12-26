@@ -52,6 +52,15 @@ pub fn parse_netstat(text: str) -> Traffic {
     sum
 }
 
+/// Whether macOS mounted this for itself. That is the volumes that make up the system,
+/// and the simulators of Xcode, which are images that already count on the system disk.
+priv fn is_hidden_mount(mount: str) -> bool {
+    for prefix in ["/System/Volumes/", "/Library/Developer/CoreSimulator/", "/private/var/run/com.apple.security.cryptexd/"] {
+        if mount.starts_with(prefix) { return true }
+    }
+    false
+}
+
 /// Reads what `df -kP` prints, with the system disk first and then the largest.
 ///
 /// On macOS the volumes of one disk share its free space, so there `shared_space` counts everything
@@ -63,7 +72,7 @@ pub fn parse_df(text: str, shared_space: bool) -> Vec<Disk> {
         let words = std.text.split_whitespace(line)
         if words.len() < 6 { continue }
         let mount = after_words(line, 5)
-        let is_disk = words[0].contains("/") && !words[0].starts_with("/dev/loop") && !mount.starts_with("/System/Volumes/")
+        let is_disk = words[0].contains("/") && !words[0].starts_with("/dev/loop") && !is_hidden_mount(mount)
         let total_kb = number_at(words, 1)
         if total_kb == 0 || (!is_disk && mount != "/") { continue }
         // The same disk can be mounted in more than one place.

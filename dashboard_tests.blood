@@ -147,9 +147,12 @@ test "disks leave out what isn't one, with the system disk first" {
         /dev/disk3s1s1   971350180  11000000 400000000     3%    /
         /dev/disk3s5     971350180 550000000 400000000    58%    /System/Volumes/Data
         map auto_home            0         0         0   100%    /System/Volumes/Data/home
+        /dev/disk5s1      17000000  16500000    500000    98%    /Library/Developer/CoreSimulator/Volumes/iOS_22F77
+        /dev/disk7s1      18000000  17500000    500000    98%    /private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.2.91016.19.pXtYQc
+        /dev/disk9s1       1000000    400000    600000    40%    /Volumes/My Disk
         """
     let volumes = parse_df(mac, true)
-    assert volumes.len() == 1 && volumes[0].used_kb == 571_350_180
+    assert [d.mount.clone() for d in volumes] == ["/", "/Volumes/My Disk"] && volumes[0].used_kb == 571_350_180
     assert parse_df("", false).len() == 0
 }
 

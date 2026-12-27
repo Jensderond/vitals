@@ -119,6 +119,24 @@ test "every look works without colors and before the first figures" {
     }
 }
 
+test "a busy GPU fits in every look, also without a number of cores" {
+    for look in LOOKS {
+        for (cols, rows) in [(100u16, 24u16), (100, 32), (140, 45), (217, 60)] {
+            for cores in [0u64, 20] {
+                let s = look_state(look, 6, 2)
+                s.sampler.gpu = .Some(Gpu { load: 1000, cores })
+                s.sampler.gpu_history = s.sampler.cpu_history.clone()
+                let app = tui.TestApp.new<Msg>(cols, rows)
+                app.draw { mut v => draw(mut s, mut v) }
+                assert app.contains("GPU") && app.contains("20 cores") == (cores == 20)
+                assert app.contains("100%") || app.contains(big_figures("100%", false)[0].trim())
+                for part in ["MEM", "NET", "DISKS", "node", "198%"] { assert app.contains(part) }
+                assert app.row(rows.to_u64() - 1).contains("q quit")
+            }
+        }
+    }
+}
+
 test "every core has a drip, and a busy one is longer" {
     for cores in [1u64, 8, 40, 256] {
         let app = tui.TestApp.new<Msg>(120, 3)

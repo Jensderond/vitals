@@ -81,15 +81,22 @@ priv fn trace_ink(skin: Skin, x: u64, width: u64) -> tui.Color {
 priv fn alarm(skin: Skin, level: u64, from: u64) -> tui.Color { if skin.look == .Blood { skin.accent } else if level >= from { skin.danger } else { skin.ink } }
 
 priv const FIGURES: u16 = 24
+/// How high the CPU graph stays when it makes room for the GPU: enough for the biggest figures.
+priv const CPU_ROWS_WITH_GPU: u64 = 7
+
+priv fn gpu_cores_text(gpu: Gpu) -> str { if gpu.cores > 0 { "${gpu.cores} cores" } else { "" } }
 
 priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
     let m = s.sampler.memory
-    let total = std.num.clamp(area.rows * 2 / 5, 10, 19).to_u64()
-    let net_rows = std.num.max(total / 4, 3)
-    let mem_rows = std.num.max(total / 4, 2)
-    let cpu_rows = total - net_rows - mem_rows
+    let base = std.num.clamp(area.rows * 2 / 5, 10, 19).to_u64()
+    let net_rows = std.num.max(base / 4, 3)
+    let mem_rows = std.num.max(base / 4, 2)
     let width = area.cols.to_u64() - FIGURES.to_u64() - 2
     let spaced = area.rows >= 32
+    // Without room for its own graph, the GPU is a figure next to the graph of the CPU.
+    let gpu_rows = if spaced && s.sampler.gpu is .Some(_) { net_rows } else { 0 }
+    let cpu_rows = if gpu_rows > 0 { std.num.min(base - net_rows - mem_rows, CPU_ROWS_WITH_GPU) } else { base - net_rows - mem_rows }
+    let total = cpu_rows + gpu_rows + mem_rows + net_rows
     let is_blood = skin.look == .Blood
     // The details need the room for their buttons.
     let drips: u64 = if spaced && is_blood && s.detail is .None { 2 } else { 0 }
@@ -110,10 +117,20 @@ priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
                 if !in_words { v.text(core_blocks(s.sampler.cores, 12), .{ foreground: alarm(skin, 0, 1) }) }
                 v.text(if in_words { "${fmt_cores(s.sampler.cpu * s.sampler.cores.len())} of ${s.sampler.cores.len()} cores busy" } else { "${s.sampler.cores.len()} cores" }, .{ foreground: skin.soft })
             }
+            if s.sampler.gpu is .Some(gpu) {
+                if gpu_rows == 0 {
+                    v.row(ONE_LINE) { mut v =>
+                        v.text("GPU", .{ foreground: skin.soft })
+                        v.text(fmt_percent(gpu.load), .{ bold: true, foreground: alarm(skin, gpu.load, MACHINE_BUSY) })
+                        v.text(gpu_cores_text(gpu), .{ foreground: skin.soft })
+                    }
+                }
+            }
         }
     }
+    if s.sampler.gpu is .Some(gpu) { if gpu_rows > 0 { draw_gpu(s, mut v, skin, gpu, width, gpu_rows, cpu_rows) } }
     v.row(lead(mem_rows)) { mut v =>
-        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "MEM", [Trace { history: s.sampler.mem_history.clone(), max: 1000, ink: skin.ink }], width, mem_rows, cpu_rows) }
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "MEM", [Trace { history: s.sampler.mem_history.clone(), max: 1000, ink: skin.ink }], width, mem_rows, cpu_rows + gpu_rows) }
         v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
             let ink = alarm(skin, mem_load, MACHINE_BUSY)
             let swap = if m.swap_used_kb() > 0 { "swap ${fmt_kb(m.swap_used_kb())}" } else { "" }
@@ -133,7 +150,7 @@ priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
         }
     }
     v.row(lead(net_rows)) { mut v =>
-        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "NET", [Trace { history: s.sampler.down_history.clone(), max: peak, ink: skin.ink }, Trace { history: s.sampler.up_history.clone(), max: peak, ink: skin.second }], width, net_rows, cpu_rows + mem_rows) }
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "NET", [Trace { history: s.sampler.down_history.clone(), max: peak, ink: skin.ink }, Trace { history: s.sampler.up_history.clone(), max: peak, ink: skin.second }], width, net_rows, cpu_rows + gpu_rows + mem_rows) }
         v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
             v.text("↓ ${rate_text(s.sampler.down)}", .{ bold: true, foreground: skin.ink })
             v.text("↑ ${rate_text(s.sampler.up)}", .{ bold: true, foreground: skin.second })
@@ -146,6 +163,25 @@ priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
     let used = 1 + disk_rows + total + (if spaced { 3 } else { 0 }) + drips
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         skin_main(mut s, mut v, skin, Area { cols: area.cols, rows: area.rows - used.to_u16(), max_width: area.cols })
+    }
+}
+
+/// The GPU over time, `top` lines down the paper.
+priv fn draw_gpu(s: State, mut v: tui.View<Msg>, skin: Skin, gpu: Gpu, width: u64, height: u64, top: u64) {
+    v.row(lead(height)) { mut v =>
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "GPU", [Trace { history: s.sampler.gpu_history.clone(), max: 1000, ink: skin.ink }], width, height, top) }
+        v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
+            let ink = alarm(skin, gpu.load, MACHINE_BUSY)
+            if height >= 4 {
+                v.row(tui.Box { width: .Fill, height: .Fixed(3) }) { mut v =>
+                    v.col(tui.Box { width: .Fixed(if gpu.load >= 995 { 16 } else { 13 }), height: .Fill }) { mut v => draw_figures(mut v, fmt_percent(gpu.load), false, ink) }
+                    v.text(gpu_cores_text(gpu), .{ foreground: skin.soft })
+                }
+            } else {
+                v.text(fmt_percent(gpu.load), .{ bold: true, foreground: ink })
+                v.text(gpu_cores_text(gpu), .{ foreground: skin.soft })
+            }
+        }
     }
 }
 

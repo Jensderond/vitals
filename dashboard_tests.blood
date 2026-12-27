@@ -95,6 +95,39 @@ test "history keeps the newest samples" {
     assert history.len() == 600 && history[0] == 400 && history[599] == 999
 }
 
+test "the GPU figure covers only the newest samples" {
+    assert recent_mean([1000u64, 0, 100, 200, 300].to_vec(), 4) == 150
+    assert recent_mean([700u64].to_vec(), 4) == 700
+    assert recent_mean([], 4) == 0
+}
+
+test "the GPU has a graph with enough room, and else only a figure" {
+    let s = big_state(6, 2)
+    s.sampler.gpu = .Some(Gpu { load: 370, cores: 20 })
+    for i in 0..700 { add_sample(mut s.sampler.gpu_history, i % 1001) }
+    for (cols, rows) in [(100u16, 24u16), (100, 31), (100, 32), (140, 45), (400, 120)] {
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        app.draw { mut v => draw(mut s, mut v) }
+        let order: Vec<str> = []
+        for i in 0..rows.to_u64() {
+            for label in ["CPU", "GPU", "MEM", "NET"] { if app.row(i).trim().starts_with(label) { order.push(label.clone()) } }
+        }
+        let has_graph = rows >= 32
+        assert order == (if has_graph { ["CPU", "GPU", "MEM", "NET"].to_vec() } else { ["CPU", "MEM", "NET"].to_vec() })
+        assert app.contains("GPU") && app.contains("20 cores")
+        assert app.contains("37%") || app.contains(big_figures("37%", false)[0].trim())
+        // The list keeps room for a useful number of apps, and the bottom line stays.
+        assert app.contains("node") && app.contains("worker3") && app.row(rows.to_u64() - 1).contains("q quit")
+    }
+    // Most servers have none, and there nothing changes.
+    s.sampler.gpu = .None
+    for (cols, rows) in [(100u16, 24u16), (140, 45)] {
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        app.draw { mut v => draw(mut s, mut v) }
+        assert !app.contains("GPU")
+    }
+}
+
 test "rates survive a card that disappears and huge counts" {
     assert rate(1000, 5000, 2000) == 2000
     assert rate(5000, 1000, 2000) == 0
@@ -183,7 +216,9 @@ test "the graphs move without touching the list or the figures" {
             s.sample_graphs(started + i * 500_000_000, true)
             assert s.cpu_history.len() == i && s.mem_history.len() == i
             assert s.down_history.len() == i && s.up_history.len() == i
+            assert s.gpu_history.len() == (if s.gpu is .Some(_) { i } else { 0 })
         }
+        for load in s.gpu_history { assert load <= 1000 }
         for i in 0..3 { assert s.cpu_history[i] <= 1000 && s.mem_history[i] > 0 && s.mem_history[i] <= 1000 }
         // Only `sample` tells the usage in figures, and there was no second one.
         assert !s.ready && s.cpu == 0 && s.procs.len() == procs

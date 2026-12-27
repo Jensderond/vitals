@@ -91,6 +91,9 @@ and network over time at the top, then the disks, and your apps below them. The
 details of an app open in the same place as the list, so the graphs stay in
 view.
 
+On macOS the dashboard also shows how busy the GPU is. It has a graph from 32
+rows on, and only a figure below that.
+
 The graphs move twice a second. The list and the figures change every 2 seconds,
 so that a row stays in place long enough to select it. On macOS, the memory and
 network graphs also get a new value every 2 seconds.
@@ -127,6 +130,9 @@ A CPU figure of 100% is one full core, so an app can go above it. The memory of
 an app counts what its processes share only once on Linux. On macOS, it adds up
 the figures that Activity Monitor shows. For processes of other users, such as
 `WindowServer`, those figures are up to 10 seconds old.
+
+The GPU figure is for the whole GPU, over the last 2 seconds. macOS doesn't tell
+how busy each GPU core is, or which app uses it.
 
 Network figures leave out containers and VPNs, because their traffic also goes
 through a real network card. Disks leave out network drives and the

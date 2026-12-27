@@ -114,6 +114,22 @@ pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading n
     }
 }
 
+/// The graphics processor as a whole. macOS doesn't tell how busy each of its cores is.
+@derive(Copy, Eq, Show)
+pub struct Gpu {
+    /// Permille of the whole GPU.
+    pub load: u64
+    /// 0 when the system doesn't tell.
+    pub cores: u64 = 0
+}
+
+/// Reads what the graphics driver tells about itself, which `ioreg` prints for every user. Gives
+/// nothing on Linux, and on a Mac without such a driver, such as a virtual one.
+pub fn read_gpu() -> Option<Gpu> needs { std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return .None }
+    parse_ioreg_gpu(run_or_empty(["/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"].to_vec()))
+}
+
 pub fn read_macos_commands() -> Map<u64, str> needs { std.sys.Process } {
     parse_ps_commands(run_or_empty(ps_commands()))
 }
@@ -305,6 +321,23 @@ pub fn parse_boot_time(text: str) -> u64 { hundredths(value_after(sysctl_value(t
 pub struct VmPages {
     pub used_kb: u64
     pub cached_kb: u64
+}
+
+/// The number that `ioreg` prints for `name`: `"name" = 20`, or `"name"=20` inside a list.
+priv fn ioreg_number(text: str, name: str) -> Option<u64> {
+    let key = "\"$name\""
+    let at = (try text.find(key)).ok()?
+    let rest = text[at + key.len()..text.len()].trim_start()
+    if !rest.starts_with("=") { return .None }
+    let digits = rest[1..rest.len()].trim_start()
+    let end: u64 = 0
+    while end < digits.len() && digits.byte(end) >= '0' && digits.byte(end) <= '9' { end += 1 }
+    (try std.num.parse_u64(digits[0..end])).ok()
+}
+
+pub fn parse_ioreg_gpu(text: str) -> Option<Gpu> {
+    let percent = ioreg_number(text, "Device Utilization %")?
+    .Some(Gpu { load: std.num.min(percent, 100) * 10, cores: ioreg_number(text, "gpu-core-count") ?? 0 })
 }
 
 /// Memory as Activity Monitor counts it. Used is app memory, wired memory and compressed memory, and

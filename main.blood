@@ -13,7 +13,7 @@ const USAGE: str = """
     Keys: up/down select, enter details, esc back, / search,
     c sort by CPU, m sort by memory, a sort by age,
     g group by app or list processes, x stop the open process,
-    d dashboard or compact view, q quit.
+    d dashboard or compact view, u GPU on a small screen, q quit.
     You can also tap rows, column titles and the bottom line.
 
     100% CPU is one full core, so an app can go above 100%.
@@ -96,6 +96,7 @@ pub fn main() -> u8 {
         let next_sample = started + TICK_NS
         let next_graph = started + TICK_NS
         let was_on_dashboard = false
+        let was_with_gpu = false
         let status = tui.run(
             mut rt, mut state, config, wake, inbox,
             { mut s, mut v =>
@@ -104,10 +105,11 @@ pub fn main() -> u8 {
                 // Look again soon after stopping a process, to show whether it worked.
                 if s.carry_out_stop() { next_sample = now + TICK_NS }
                 let on_dashboard = s.shows_dashboard(v.cols, v.rows)
+                let with_gpu = on_dashboard || s.gpu_first
                 // Before the list, which can take a while to read, to keep the graphs even.
                 if now + EARLY_NS >= next_graph {
                     next_graph = now + TICK_NS
-                    s.sampler.sample_graphs(now, on_dashboard)
+                    s.sampler.sample_graphs(now, on_dashboard, with_gpu)
                 }
                 let sampled = now + EARLY_NS >= next_sample
                 if sampled {
@@ -118,7 +120,9 @@ pub fn main() -> u8 {
                 }
                 // The dashboard needs more figures, and gets them as soon as it opens.
                 if on_dashboard && (sampled || !was_on_dashboard) { s.sampler.sample_devices(std.sys.Clock.now()) }
+                if with_gpu && (sampled || !was_with_gpu) { s.sampler.sample_gpu(!was_with_gpu) }
                 was_on_dashboard = on_dashboard
+                was_with_gpu = with_gpu
                 draw(mut s, mut v)
             },
             { mut s, move msg => s.update(msg) },

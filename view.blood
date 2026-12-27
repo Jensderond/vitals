@@ -6,6 +6,7 @@ pub enum Msg {
     SortBy { sort: Sort }
     ToggleGroup
     ToggleDashboard
+    ToggleGpu
     Open { row: u64 }
     OpenProcess { pid: u64 }
     Search
@@ -50,6 +51,8 @@ pub struct State {
     pub page: u64 = 1
     /// Whether the user chose the small layout on a screen with room for the dashboard.
     pub compact: bool = false
+    /// Whether the user asked for the GPU on a screen without room for a graph of its own.
+    pub gpu_first: bool = false
     /// The colors that fit the background of the terminal.
     pub look: Look = .Blood
     /// Whether the terminal still has to tell its background. Until then the screen stays empty, so that
@@ -57,7 +60,12 @@ pub struct State {
     pub is_waiting: bool = false
     /// Whether the last frame had room for the dashboard.
     priv has_room: bool = false
+    /// Whether the last frame had a GPU to show, but no room for a graph of its own.
+    priv can_put_gpu_first: bool = false
 }
+
+/// The GPU, if the user asked for it.
+pub fn State.chosen_gpu(s: State) -> Option<Gpu> { if s.gpu_first { s.sampler.gpu } else { .None } }
 
 /// Rebuilds the list after a new sample or a change of order or grouping.
 pub fn State.refresh(mut s: State) {
@@ -192,6 +200,7 @@ pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
             s.refresh()
         }
         .ToggleDashboard => { s.compact = !s.compact }
+        .ToggleGpu => { s.gpu_first = !s.gpu_first }
         .Open(row) => {
             if row < s.rows.len() {
                 s.select(row)
@@ -294,6 +303,7 @@ pub fn State.on_event(mut s: State, ev: terminal.Event) -> tui.Action {
     if code == 'm' { return s.update(.SortBy(.Mem)) }
     if code == 'a' { return s.update(.SortBy(.Age)) }
     if code == 'd' && s.has_room { return s.update(.ToggleDashboard) }
+    if code == 'u' && s.can_put_gpu_first { return s.update(.ToggleGpu) }
     if in_detail {
         if code == 'x' { return s.update(.AskStop) }
         let members = s.members()
@@ -345,6 +355,9 @@ priv const NARROW: u16 = 32
 priv const LIST_KEYS: u16 = 39
 /// And this wide without its keys. A narrower screen has no room for the search button.
 priv const LIST_WORDS: u16 = 27
+/// What the button for the GPU adds to that, with its key and without.
+priv const GPU_KEY: u16 = 6
+priv const GPU_WORD: u16 = 4
 
 /// Keeps the selection on screen in a list of `page` rows, and leaves no empty lines below a list that
 /// could fill them.

@@ -72,6 +72,7 @@ You can tap apps, column titles, and the bottom line, or use these keys:
 | `x`      | Stop the open process                |
 | `g`      | Group by app or list every process   |
 | `d`      | Switch between dashboard and compact |
+| `u`      | Show the GPU on a small screen       |
 | `q`      | Go back or quit                      |
 
 ### Search
@@ -92,7 +93,8 @@ details of an app open in the same place as the list, so the graphs stay in
 view.
 
 On macOS the dashboard also shows how busy the GPU is. It has a graph from 32
-rows on, and only a figure below that.
+rows on, and only a figure below that. On a smaller screen, press `u` or tap the
+CPU graph to see the GPU, and do it again to go back.
 
 The graphs move twice a second. The list and the figures change every 2 seconds,
 so that a row stays in place long enough to select it. On macOS, the memory and

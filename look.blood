@@ -156,6 +156,8 @@ pub fn skin_header(s: State, mut v: tui.View<Msg>, skin: Skin, wide: bool) {
 /// From this size on, there is room for the graphs next to a list that is as useful as on its own.
 priv const DASHBOARD_COLS: u16 = 100
 priv const DASHBOARD_ROWS: u16 = 24
+/// From this many rows on, the dashboard has spacing and a graph for the GPU.
+priv const SPACED_ROWS: u16 = 32
 /// The network graph shows at least this many bytes per second, so that a quiet network looks quiet.
 priv const QUIET_TRAFFIC: u64 = 10_240
 
@@ -168,6 +170,7 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     s.has_room = fits_dashboard(v.cols, v.rows)
     let skin = s.look.skin()
     let wide = s.shows_dashboard(v.cols, v.rows)
+    s.can_put_gpu_first = s.sampler.gpu is .Some(_) && !(wide && v.rows >= SPACED_ROWS)
     let theme = tui.Theme { base: skin.ground, selected: skin.selected, border: skin.track, mode: if skin.look == .Chart { .Light } else { .Dark }, ..v.theme() }
     let _ = v.swap_theme(theme)
     // A phone has no columns to spare for a margin.
@@ -189,14 +192,26 @@ pub fn draw(mut s: State, mut v: tui.View<Msg>) {
     }
 }
 
+/// The widest that the CPU, GPU and memory get in one line.
+priv const LINE_WITH_GPU: u16 = 33
+
 /// The system in one line, for a phone with its keyboard open.
 priv fn skin_line(s: State, mut v: tui.View<Msg>, skin: Skin) {
     v.row(ONE_LINE) { mut v =>
-        v.text("CPU", .{ foreground: skin.soft })
-        v.text(s.cpu_text(), .{ bold: true, foreground: skin.ink })
+        let gpu = s.chosen_gpu()
+        // The GPU takes the place of the CPU when they don't fit next to each other.
+        if gpu is .None || v.cols >= LINE_WITH_GPU {
+            v.text("CPU", .{ foreground: skin.soft })
+            v.text(s.cpu_text(), .{ bold: true, foreground: skin.ink })
+        }
+        if gpu is .Some(gpu) {
+            v.text("GPU", .{ foreground: skin.soft })
+            v.text(fmt_percent(gpu.load), .{ bold: true, foreground: skin.ink })
+        }
         v.text("MEM", .{ foreground: skin.soft })
         v.text(s.mem_text(), .{ bold: true, foreground: skin.ink })
     }
+    if s.can_put_gpu_first { v.on_click(.ToggleGpu) }
 }
 
 /// The list, or the details when they are open.
@@ -279,13 +294,14 @@ priv fn skin_list(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
     if has_notice { v.text(s.notice, .{ width: .Fill, foreground: skin.accent }) }
     if has_search { skin_search(mut s, mut v, skin, area) }
     if has_hints {
-        let keys = area.cols >= LIST_KEYS
+        let keys = area.cols >= LIST_KEYS + (if s.can_put_gpu_first { GPU_KEY } else { 0 })
         v.row(ONE_LINE) { mut v =>
             skin_hint(mut v, skin, keys, "c", "cpu", .SortBy(.Cpu))
             skin_hint(mut v, skin, keys, "m", "mem", .SortBy(.Mem))
             skin_hint(mut v, skin, keys, "a", "age", .SortBy(.Age))
             skin_hint(mut v, skin, keys, "g", if s.grouped { "split" } else { "group" }, .ToggleGroup)
             if s.has_room { skin_hint(mut v, skin, keys, "d", if s.compact { "dashboard" } else { "compact" }, .ToggleDashboard) }
+            if s.can_put_gpu_first && area.cols >= LIST_WORDS + GPU_WORD { skin_hint(mut v, skin, keys, "u", "gpu", .ToggleGpu) }
             if area.cols >= LIST_WORDS { skin_hint(mut v, skin, keys, "/", "find", .Search) }
             skin_hint(mut v, skin, keys, "q", "quit", .Quit)
         }

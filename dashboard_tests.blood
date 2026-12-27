@@ -89,6 +89,50 @@ test "names and commands in the dashboard can't control the terminal" {
     assert !app.ansi_str().contains("[2Jevil")
 }
 
+test "a small screen shows the GPU when asked, with a key or a tap" {
+    for look in [Look.Chart, .Blood] {
+        for (cols, rows) in [(24u16, 8u16), (30, 12), (33, 11), (36, 20), (40, 16), (44, 22), (45, 30), (60, 40), (100, 23), (100, 24), (140, 31)] {
+            let s = big_state(6, 2)
+            s.look = look
+            s.sampler.gpu = .Some(Gpu { load: 370, cores: 20 })
+            for i in 0..700 { add_sample(mut s.sampler.gpu_history, i % 1001) }
+            let app = tui.TestApp.new<Msg>(cols, rows)
+            app.draw { mut v => draw(mut s, mut v) }
+            assert !s.gpu_first
+            assert app.contains("gpu") == (rows >= 12 && cols >= 31)
+            press(mut s, 'u')
+            app.draw { mut v => draw(mut s, mut v) }
+            assert s.gpu_first && app.contains("GPU")
+            assert app.contains("37%") || app.contains(big_figures("37%", false)[0].trim())
+            // The CPU gives way only when there is a single narrow line for everything.
+            assert app.contains("CPU ") && app.contains("45%") || rows < 12 && cols < 33
+            assert app.contains("node") && app.contains("MEM")
+            if rows >= 12 { assert app.row(rows.to_u64() - 1).contains("quit") }
+            press(mut s, 'u')
+            assert !s.gpu_first
+            // The graph or line of the CPU does the same.
+            app.draw { mut v => draw(mut s, mut v) }
+            let line: u16 = 0
+            for i in 0..rows { if app.row(i.to_u64()).trim().starts_with("CPU") { line = i; break } }
+            let tapped = app.click(4, line)
+            assert tapped is .Some(_)
+            if tapped is .Some(i) { s.update(app.rt.view.msgs[i]) }
+            assert s.gpu_first
+        }
+    }
+}
+
+test "nothing asks for a GPU that isn't there or already has a graph" {
+    for (cols, rows) in [(40u16, 20u16), (100, 24), (140, 45)] {
+        let s = big_state(6, 2)
+        if rows == 45 { s.sampler.gpu = .Some(Gpu { load: 370, cores: 20 }) }
+        let app = tui.TestApp.new<Msg>(cols, rows)
+        app.draw { mut v => draw(mut s, mut v) }
+        press(mut s, 'u')
+        assert !s.gpu_first && !app.contains("gpu")
+    }
+}
+
 test "history keeps the newest samples" {
     let history: Vec<u64> = []
     for i in 0..1000 { add_sample(mut history, i) }
@@ -213,7 +257,7 @@ test "the graphs move without touching the list or the figures" {
         let started = std.sys.Clock.now()
         for i in 1..4 {
             std.sys.Clock.sleep(std.time.millis(50))
-            s.sample_graphs(started + i * 500_000_000, true)
+            s.sample_graphs(started + i * 500_000_000, true, true)
             assert s.cpu_history.len() == i && s.mem_history.len() == i
             assert s.down_history.len() == i && s.up_history.len() == i
             assert s.gpu_history.len() == (if s.gpu is .Some(_) { i } else { 0 })
@@ -223,8 +267,12 @@ test "the graphs move without touching the list or the figures" {
         // Only `sample` tells the usage in figures, and there was no second one.
         assert !s.ready && s.cpu == 0 && s.procs.len() == procs
         // Away from the dashboard nobody sees the network.
-        s.sample_graphs(started + 2_000_000_000, false)
+        s.sample_graphs(started + 2_000_000_000, false, false)
         assert s.cpu_history.len() == 4 && s.down_history.len() == 3
+        // A small screen can still ask for the GPU.
+        let before = s.gpu_history.len()
+        s.sample_graphs(started + 2_500_000_000, false, true)
+        assert s.down_history.len() == 3 && s.gpu_history.len() == (if s.gpu is .Some(_) { before + 1 } else { 0 })
     }
 }
 

@@ -1,0 +1,123 @@
+/// Reads the memory of other users' processes on macOS.
+///
+/// The kernel keeps a ledger of what each process uses. One entry is `phys_footprint`, the figure
+/// that Activity Monitor and `top` show, and the kernel tells it about every process to every user.
+/// The `ledger` call that asks for it has no public header, so nothing here takes it for granted:
+/// the call is looked up while Vitals runs and the entry by its name. When something is missing, the
+/// figures come from `top` instead, which costs a thousand times more.
+namespace vitals
+
+pub shareable extern service LedgerSys {
+    @target(os: "macos")
+    priv fn find_symbol(scope: i64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "macos")
+    @indirect
+    priv fn ledger_template(call: u64, command: i32, @ptr mut into: [u8], mut count: i32, unused: u64) -> i32;
+    @target(os: "macos")
+    @indirect
+    priv fn ledger_entries(call: u64, command: i32, pid: u64, @ptr mut into: [i64], mut count: i32) -> i32 fails { std.os.Errno };
+}
+
+/// Makes `dlsym` look in every library that is loaded, which is `RTLD_DEFAULT`.
+priv const ANY_LIBRARY: i64 = -2
+priv const LEDGER_ENTRY_INFO: i32 = 1
+priv const LEDGER_TEMPLATE_INFO: i32 = 2
+/// `struct ledger_template_info` is a name, a group and a unit, of 32 bytes each.
+priv const LABEL_BYTES: u64 = 32
+priv const TEMPLATE_BYTES: u64 = 3 * LABEL_BYTES
+/// `struct ledger_entry_info` is 6 words of 8 bytes, and the first is the balance.
+priv const ENTRY_WORDS: u64 = 6
+/// The error for a process that doesn't exist, which is `ESRCH`.
+priv const NO_SUCH_PROCESS: i32 = 3
+
+/// How to ask for a footprint: the address of `ledger`, and the place of the entry in each ledger.
+@derive(Copy)
+pub struct FootprintEntry {
+    priv call: u64
+    priv index: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LedgerAnswer {
+    Kb(u64)
+    /// The process ended after `ps` listed it.
+    Gone
+    Refused
+}
+
+/// Where the footprints come from. The tests put their own answers here.
+pub shareable service Ledger {
+    /// How to ask for a footprint, or nothing when this version of macOS doesn't tell.
+    fn find_entry() -> Option<FootprintEntry>;
+    fn footprint(pid: u64, entry: FootprintEntry) -> LedgerAnswer;
+}
+
+pub layer Ledger.Kernel: Ledger needs { LedgerSys } {
+    fn find_entry() -> Option<FootprintEntry> { find_kernel_entry() }
+    fn footprint(pid: u64, entry: FootprintEntry) -> LedgerAnswer { ask_kernel(pid, entry) }
+}
+
+priv fn find_kernel_entry() -> Option<FootprintEntry> needs { LedgerSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let call = LedgerSys.find_symbol(ANY_LIBRARY, c"ledger")
+    if call == 0 { return .None }
+    // Room for 128 entries. macOS 27 has 68, and the kernel never fills in more than it is asked for.
+    let template: [u8; 12288] = [0u8; 12288]
+    let room = template.len() / TEMPLATE_BYTES
+    let count: i32 = room.to_i32()
+    if LedgerSys.ledger_template(call, LEDGER_TEMPLATE_INFO, mut template, mut count, 0) != 0 { return .None }
+    let filled = std.num.min(std.num.max(count, 0).to_u64(), room)
+    let index = footprint_index(template[0..filled * TEMPLATE_BYTES])?
+    .Some(FootprintEntry { call, index })
+}
+
+priv fn ask_kernel(pid: u64, entry: FootprintEntry) -> LedgerAnswer needs { LedgerSys } {
+    if !(std.os.target() is .MacOs) { return .Refused }
+    let entries: [i64; 768] = [0i64; 768]
+    if entry.index >= entries.len() / ENTRY_WORDS { return .Refused }
+    // The kernel fills in the first entries, so it is enough to ask up to this one.
+    let count: i32 = (entry.index + 1).to_i32()
+    let status = try LedgerSys.ledger_entries(entry.call, LEDGER_ENTRY_INFO, pid, mut entries, mut count)
+    match status {
+        .Ok(_) => if count.to_i64() > entry.index.to_i64() { .Kb(balance_kb(entries[entry.index * ENTRY_WORDS])) } else { .Refused },
+        .Err(e) => if e.code == NO_SUCH_PROCESS { .Gone } else { .Refused },
+    }
+}
+
+/// The place of `phys_footprint` in the kernel's list of entries, which differs between versions of
+/// macOS. Only an entry in bytes will do, because the figures would be wrong with any other unit.
+pub fn footprint_index(template: [u8]) -> Option<u64> {
+    for i in 0..template.len() / TEMPLATE_BYTES {
+        let at = i * TEMPLATE_BYTES
+        let unit = at + 2 * LABEL_BYTES
+        if is_label(template[at..at + LABEL_BYTES], "phys_footprint") && is_label(template[unit..unit + LABEL_BYTES], "bytes") {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `field` holds `text` and then a zero, which is how C ends a text.
+priv fn is_label(field: [u8], text: str) -> bool {
+    let wanted: [u8] = text
+    field.len() > wanted.len() && field[0..wanted.len()] == wanted && field[wanted.len()] == 0
+}
+
+/// A balance in KiB. The kernel's figure is signed, and below zero there is nothing to show.
+pub fn balance_kb(bytes: i64) -> u64 { std.num.max(bytes, 0).to_u64() / 1024 }
+
+/// Fills in the memory of the processes at `others` in `procs`. Returns whether the kernel tells it.
+/// A process that ended says nothing about that, and one that is refused doesn't spoil the rest.
+pub fn fill_footprints(mut procs: Vec<ProcReading>, others: [u64]) -> bool needs { Ledger } {
+    let .Some(entry) = Ledger.find_entry() else { return false }
+    let answered = false
+    let refused = false
+    for i in others {
+        match Ledger.footprint(procs[i].pid, entry) {
+            .Kb(kb) => { procs[i].mem_kb = kb; answered = true },
+            .Gone => {},
+            .Refused => { refused = true },
+        }
+    }
+    answered || !refused
+}

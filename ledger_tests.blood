@@ -1,0 +1,103 @@
+/// The kernel's part is played by layers that answer in its format, so that these tests can make it
+/// refuse. The last test asks the real one.
+namespace vitals
+
+/// Writes the name and the unit of entry `i`, as `ledger` does.
+priv fn write_label(mut template: [u8], i: u64, name: str, unit: str) {
+    let name_bytes: [u8] = name
+    let unit_bytes: [u8] = unit
+    for c in 0..name_bytes.len() { template[i * 96 + c] = name_bytes[c] }
+    for c in 0..unit_bytes.len() { template[i * 96 + 64 + c] = unit_bytes[c] }
+}
+
+test "the footprint is found by its whole name and its unit" {
+    let template: [u8; 384] = [0u8; 384]
+    write_label(mut template, 0, "phys_footprint_peak", "bytes")
+    write_label(mut template, 1, "phys_foot", "bytes")
+    write_label(mut template, 2, "phys_footprint", "bytes")
+    assert footprint_index(template) == .Some(2)
+    assert footprint_index(template[0..192]) is .None && footprint_index(template[0..0]) is .None
+    // Half an entry is no entry.
+    assert footprint_index(template[0..287]) is .None
+    write_label(mut template, 2, "phys_footprint", "pages")
+    assert footprint_index(template) is .None
+}
+
+test "a balance below zero counts as nothing" {
+    assert balance_kb(3 * 1024 * 1024 + 1023) == 3072
+    assert balance_kb(0) == 0 && balance_kb(-1) == 0 && balance_kb(-9_000_000_000) == 0
+}
+
+
+/// Answers by PID: 1 has 5 MiB, 2 has ended, and the kernel refuses the rest.
+layer Ledger.Mixed: Ledger {
+    fn find_entry() -> Option<FootprintEntry> { .Some(FootprintEntry { call: 1, index: 0 }) }
+    fn footprint(pid: u64, _entry: FootprintEntry) -> LedgerAnswer {
+        if pid == 1 { .Kb(5120) } else if pid == 2 { .Gone } else { .Refused }
+    }
+}
+
+/// A macOS without `ledger`, or without the entry.
+layer Ledger.Missing: Ledger {
+    fn find_entry() -> Option<FootprintEntry> { .None }
+    fn footprint(_pid: u64, _entry: FootprintEntry) -> LedgerAnswer { .Refused }
+}
+
+layer Ledger.Refusing: Ledger {
+    fn find_entry() -> Option<FootprintEntry> { .Some(FootprintEntry { call: 1, index: 0 }) }
+    fn footprint(_pid: u64, _entry: FootprintEntry) -> LedgerAnswer { .Refused }
+}
+
+/// Every process ended right after `ps` listed it.
+layer Ledger.Ended: Ledger {
+    fn find_entry() -> Option<FootprintEntry> { .Some(FootprintEntry { call: 1, index: 0 }) }
+    fn footprint(_pid: u64, _entry: FootprintEntry) -> LedgerAnswer { .Gone }
+}
+
+priv fn listed(pid: u64) -> ProcReading {
+    ProcReading { pid, comm: "x", state: "S", time: 0, mem_kb: 7, uid: 0, age: 0 }
+}
+
+test "only a refusal for every process means that the ledger is no use" {
+    provide { Ledger.Mixed } {
+        let procs = [listed(1), listed(2), listed(3), listed(1)].to_vec()
+        // The last one isn't in the list of others, so it stays as it is.
+        assert fill_footprints(mut procs, [0u64, 1, 2])
+        assert procs[0].mem_kb == 5120 && procs[1].mem_kb == 7 && procs[2].mem_kb == 7 && procs[3].mem_kb == 7
+        assert fill_footprints(mut procs, [1u64])
+        assert !fill_footprints(mut procs, [2u64]) && !fill_footprints(mut procs, [1u64, 2])
+    }
+    provide { Ledger.Missing } {
+        let procs = [listed(1)].to_vec()
+        assert !fill_footprints(mut procs, [0u64]) && procs[0].mem_kb == 7
+    }
+}
+
+/// Whether a reading runs `top`, and gets the memory of other users' processes from it.
+priv fn asks_top() -> bool needs { std.sys.Process, std.sys.Clock, MacSys, Ledger } {
+    let ports = MachPorts {}
+    let footprints = Footprints {}
+    let r = read_macos(mut ports, mut footprints)
+    if footprints.read_at == 0 { return false }
+    for p in r.procs { if p.pid == 1 { return footprints.by_pid.lookup(1) == .Some(p.mem_kb) } }
+    false
+}
+
+@target(os: "macos")
+test "top steps in when the kernel doesn't tell, but not for processes that ended" {
+    provide { std.sys.Host, MacSys, Ledger.Missing } { assert asks_top() }
+    provide { std.sys.Host, MacSys, Ledger.Refusing } { assert asks_top() }
+    provide { std.sys.Host, MacSys, Ledger.Ended } { assert !asks_top() }
+}
+
+@target(os: "macos")
+test "the kernel tells the footprint of every user's processes" {
+    provide { std.Unsafe } { provide { std.sys.Host, MacSys, LedgerSys, Ledger.Kernel } {
+        let .Some(entry) = Ledger.find_entry() else { assert false; return }
+        // `launchd` is root's.
+        assert Ledger.footprint(1, entry) is .Kb(kb) && kb > 1024
+        // PIDs stay below 100,000.
+        assert Ledger.footprint(999_999, entry) is .Gone
+        assert !asks_top()
+    } }
+}

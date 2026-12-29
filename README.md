@@ -130,8 +130,9 @@ unless you run Vitals as root.
 
 A CPU figure of 100% is one full core, so an app can go above it. The memory of
 an app counts what its processes share only once on Linux. On macOS, it adds up
-the figures that Activity Monitor shows. For processes of other users, such as
-`WindowServer`, those figures are up to 10 seconds old.
+the figures that Activity Monitor shows. If a version of macOS doesn't tell those
+for processes of other users, such as `WindowServer`, Vitals asks `top`, and then
+they are up to 10 seconds old.
 
 The GPU figure is for the whole GPU, over the last 2 seconds. macOS doesn't tell
 how busy each GPU core is, or which app uses it.

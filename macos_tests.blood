@@ -64,7 +64,7 @@ test "core ticks add up to the first entry" {
 }
 
 test "a live reading makes sense on this machine" {
-    provide { std.sys.Host, MacSys } {
+    provide { std.Unsafe } { provide { std.sys.Host, MacSys, LedgerSys, Ledger.Kernel } {
         let s = Sampler.open()
         s.sample()
         assert s.problem() is .None
@@ -82,7 +82,7 @@ test "a live reading makes sense on this machine" {
         for p in parse_ps(run_or_empty(ps_processes())) { if p.pid == own { listed = p.mem_kb > 0 } }
         assert listed
         assert read_macos_commands().contains(own)
-    }
+    } }
 }
 
 test "system services and installed apps don't count as started by hand" {

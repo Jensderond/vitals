@@ -1,11 +1,11 @@
 /// Takes a reading on macOS. The figures of the machine as a whole are in `macos_kernel.blood`.
 ///
-/// The process list comes from `ps`, because macOS lets only `ps` and root see the CPU and memory of
-/// other users' processes, such as `WindowServer`. The load of each core comes from the kernel.
+/// The process list comes from `ps`, because macOS lets only `ps` and root see the CPU time of other
+/// users' processes, such as `WindowServer`. The load of each core comes from the kernel.
 ///
 /// The memory that `ps` prints is not what Activity Monitor shows: it leaves out graphics memory and
-/// counts mapped files. The kernel tells the right figure for the user's own processes only, so the
-/// rest comes from `top`, which runs as root.
+/// counts mapped files. The kernel tells the right figure for the user's own processes, and for others
+/// through its ledger (see ledger.blood). If it doesn't, that part comes from `top`, which runs as root.
 namespace vitals
 
 /// What `proc_pid_rusage` fills in: `struct rusage_info_v0`, 12 words of 8 bytes.
@@ -84,10 +84,10 @@ pub fn MachPorts.open(mut ports: MachPorts) needs { MacSys } {
     ports = MachPorts { host: MacSys.host_port(), task: MacSys.task_port() }
 }
 
-/// `top` takes a quarter of a second of CPU time, so its figures are used for this long.
+/// `top` takes half a second of CPU time, so its figures are used for this long.
 priv const FOOTPRINTS_NS: u64 = 10_000_000_000
 
-/// What `top` said about the memory of each process, in KiB.
+/// What `top` said about the memory of each process, in KiB. Empty unless the ledger is no use.
 pub struct Footprints {
     priv read_at: u64 = 0
     priv by_pid: Map<u64, u64> = Map.new()
@@ -113,7 +113,7 @@ pub fn ps_commands() -> Vec<str> { ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", 
 
 pub fn top_memory() -> Vec<str> { ["/usr/bin/top", "-l", "1", "-F", "-stats", "pid,mem"].to_vec() }
 
-pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading needs { std.sys.Process, std.sys.Clock, MacSys } {
+pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading needs { std.sys.Process, std.sys.Clock, MacSys, Ledger } {
     let memory = read_mac_memory(mut ports)
     let procs = parse_ps(run_or_empty(ps_processes()))
     // Right after `ps`, because the CPU times are from this moment and `top` can take a while.
@@ -127,7 +127,7 @@ pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading n
             others.push(i)
         }
     }
-    if others.len() > 0 {
+    if others.len() > 0 && !fill_footprints(mut procs, others) {
         if footprints.read_at == 0 || clock.saturating_sub(footprints.read_at) >= FOOTPRINTS_NS {
             footprints.by_pid = parse_top_memory(run_or_empty(top_memory()))
             footprints.read_at = clock
@@ -149,8 +149,8 @@ pub fn read_macos_commands() -> Map<u64, str> needs { std.sys.Process } {
     parse_ps_commands(run_or_empty(ps_commands()))
 }
 
-/// What the kernel tells about a process, such as the memory figure that Activity Monitor shows. It
-/// tells nothing about other users' processes.
+/// What the kernel tells about a process, such as the memory figure that Activity Monitor shows. This
+/// call tells nothing about other users' processes, but the ledger does.
 priv fn read_rusage(pid: u64) -> Option<RusageV0> needs { MacSys } {
     if !(std.os.target() is .MacOs) { return .None }
     let info = RusageV0 { words: [0u64; 12] }

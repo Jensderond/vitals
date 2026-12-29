@@ -228,7 +228,7 @@ test "live disks and network make sense on this machine" {
 }
 
 test "the graphs move without touching the list or the figures" {
-    provide { std.sys.Host, MacSys } {
+    provide { std.Unsafe } { provide { std.sys.Host, MacSys, LedgerSys, Ledger.Kernel } {
         let s = Sampler.open()
         assert s.cpu_history.len() == 0 && s.mem_history.len() == 0 && s.down_history.len() == 0
         s.sample_devices(1_000_000_000)
@@ -253,7 +253,7 @@ test "the graphs move without touching the list or the figures" {
         let before = s.gpu_history.len()
         s.sample_graphs(started + 2_500_000_000, false, true)
         assert s.down_history.len() == 3 && s.gpu_history.len() == (if s.gpu is .Some(_) { before + 1 } else { 0 })
-    }
+    } }
 }
 
 test "the dashboard also tells about a new version" {

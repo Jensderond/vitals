@@ -81,6 +81,9 @@ pub struct Sampler {
     pub gpu: Option<Gpu> = .None
     /// Permille of the GPU for each graph sample, the newest last.
     pub gpu_history: Vec<u64> = []
+    /// What the driver said last, in permille, and when.
+    priv gpu_answer: u64 = 0
+    priv gpu_at: u64 = 0
     priv traffic_at: u64 = 0
     priv disks_at: u64 = 0
     priv ticks: Vec<CpuTicks> = []
@@ -97,9 +100,12 @@ pub struct Sampler {
 pub fn Sampler.open() -> Sampler needs { std.sys.Fs, std.sys.Process, std.sys.Clock, MacSys } {
     let s = Sampler {}
     s.sample()
-    s.sample_graphs(std.sys.Clock.now(), true, true)
+    let now = std.sys.Clock.now()
+    s.sample_graphs(now, true, true)
     // Only a GPU that tells something now gets asked again.
     s.gpu = read_gpu()
+    if s.gpu is .Some(gpu) { s.gpu_answer = gpu.load }
+    s.gpu_at = now
     s
 }
 
@@ -178,11 +184,10 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
 /// Adds one point to each graph. This happens more often than `sample`, so it reads only what is
 /// cheap and never looks at the processes. `now` is in nanoseconds.
 ///
-/// On macOS the memory and the network come from programs that take too long to run this often, so
-/// there the graphs repeat what `sample` and `sample_devices` found last. The GPU jumps up and down
-/// too fast for that, so it does get a new value each time. Only the dashboard has `with_devices`, and
-/// `with_gpu` is for every screen that shows the GPU.
-pub fn Sampler.sample_graphs(mut s: Sampler, now: u64, with_devices: bool, with_gpu: bool) needs { std.sys.Fs, std.sys.Process, MacSys } {
+/// On macOS the graphs of the memory and the network repeat what `sample` and `sample_devices` found
+/// last. The GPU jumps up and down too fast for that, so it does get a new value each time. Only the
+/// dashboard has `with_devices`, and `with_gpu` is for every screen that shows the GPU.
+pub fn Sampler.sample_graphs(mut s: Sampler, now: u64, with_devices: bool, with_gpu: bool) needs { std.sys.Fs, MacSys } {
     let is_mac = std.os.target() is .MacOs
     let ticks = if is_mac { read_core_ticks(mut s.mach) } else { parse_cpu(read_or_empty("/proc/stat")) }
     // All graphs start together, so that one column is the same moment in each.
@@ -192,7 +197,7 @@ pub fn Sampler.sample_graphs(mut s: Sampler, now: u64, with_devices: bool, with_
         add_sample(mut s.mem_history, permille(memory.used_kb(), memory.total_kb))
     }
     s.graph_ticks = ticks
-    if s.gpu is .Some(last) { if with_gpu { add_sample(mut s.gpu_history, (read_gpu() ?? last).load) } }
+    if with_gpu && s.gpu is .Some(_) { add_sample(mut s.gpu_history, s.ask_gpu(now)) }
     if !with_devices { return }
     if is_mac {
         if s.down is .Some(down) { add_sample(mut s.down_history, down) }
@@ -211,7 +216,7 @@ pub fn Sampler.sample_graphs(mut s: Sampler, now: u64, with_devices: bool, with_
 
 /// How many samples a graph can go back. It draws two in each column, so this fills a wide screen.
 priv const HISTORY: u64 = 600
-/// Disks fill up slowly, so there is no need to run `df` for every sample.
+/// Disks fill up slowly, so there is no need to ask for them with every sample.
 priv const DISKS_NS: u64 = 30_000_000_000
 /// The graph samples between two readings of the figures.
 priv const GPU_SAMPLES: u64 = 4
@@ -236,16 +241,27 @@ pub fn recent_mean(history: Vec<u64>, count: u64) -> u64 {
     sum / std.num.max(history.len() - from, 1)
 }
 
+/// How busy the GPU is, in permille. The driver tells this for the time since anybody last asked, and
+/// right after that it says 0. So when that was just now, the last answer still counts.
+priv fn Sampler.ask_gpu(mut s: Sampler, now: u64) -> u64 needs { MacSys } {
+    if now.saturating_sub(s.gpu_at) >= MIN_RATE_MS * 1_000_000 {
+        if read_gpu() is .Some(gpu) { s.gpu_answer = gpu.load }
+        s.gpu_at = now
+    }
+    s.gpu_answer
+}
+
 /// Brings the GPU figure up to date. One moment says little about a GPU, so the figure covers the time
 /// since the last one. When the GPU was `just_opened` its graph has nothing recent, so then it is asked.
-pub fn Sampler.sample_gpu(mut s: Sampler, just_opened: bool) needs { std.sys.Process } {
+/// `now` is in nanoseconds.
+pub fn Sampler.sample_gpu(mut s: Sampler, now: u64, just_opened: bool) needs { MacSys } {
     let .Some(gpu) = s.gpu else { return }
-    let load = if just_opened { (read_gpu() ?? gpu).load } else if s.gpu_history.len() > 0 { recent_mean(s.gpu_history, GPU_SAMPLES) } else { gpu.load }
+    let load = if just_opened { s.ask_gpu(now) } else if s.gpu_history.len() > 0 { recent_mean(s.gpu_history, GPU_SAMPLES) } else { gpu.load }
     s.gpu = .Some(Gpu { load, cores: gpu.cores })
 }
 
 /// Reads the disks and the network, for the dashboard only. `now` is in nanoseconds.
-pub fn Sampler.sample_devices(mut s: Sampler, now: u64) needs { std.sys.Fs, std.sys.Process } {
+pub fn Sampler.sample_devices(mut s: Sampler, now: u64) needs { std.sys.Fs, std.sys.Process, MacSys } {
     let elapsed_ms = now.saturating_sub(s.traffic_at) / 1_000_000
     if s.traffic_at == 0 || elapsed_ms >= MIN_RATE_MS {
         let traffic = read_traffic()

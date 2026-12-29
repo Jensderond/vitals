@@ -1,4 +1,4 @@
-/// Takes a reading on macOS.
+/// Takes a reading on macOS. The figures of the machine as a whole are in `macos_kernel.blood`.
 ///
 /// The process list comes from `ps`, because macOS lets only `ps` and root see the CPU and memory of
 /// other users' processes, such as `WindowServer`. The load of each core comes from the kernel.
@@ -36,6 +36,38 @@ pub shareable extern service MacSys {
     priv fn rusage(pid: i32, flavor: i32, mut info: RusageV0) -> i32 = "proc_pid_rusage";
     @target(os: "macos")
     priv fn pid_path(pid: i32, @ptr mut into: [u8], bytes: u32) -> i32 = "proc_pidpath";
+    @target(os: "macos")
+    priv fn value_by_name(name: std.ffi.CStr, @ptr mut into: [u8], mut size: u64, new: u64, new_size: u64) -> i32 = "sysctlbyname";
+    @target(os: "macos")
+    priv fn value(@ptr path: [i32], parts: u32, @ptr mut into: [u8], mut size: u64, new: u64, new_size: u64) -> i32 = "sysctl";
+    @target(os: "macos")
+    priv fn vm_statistics(host: u32, flavor: i32, @ptr mut into: [u32], mut words: u32) -> i32 = "host_statistics64";
+    @target(os: "macos")
+    priv fn mounts(@ptr mut into: [u8], bytes: i32, flags: i32) -> i32 = "getfsstat";
+    @target(os: "macos")
+    priv fn services_named(class: std.ffi.CStr) -> u64 = "IOServiceMatching";
+    @target(os: "macos")
+    priv fn find_services(port: u32, matching: u64, mut found: u32) -> i32 = "IOServiceGetMatchingServices";
+    @target(os: "macos")
+    priv fn next_service(found: u32) -> u32 = "IOIteratorNext";
+    @target(os: "macos")
+    priv fn copy_property(service: u32, key: u64, allocator: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty";
+    @target(os: "macos")
+    priv fn release_service(service: u32) -> i32 = "IOObjectRelease";
+    @target(os: "macos")
+    priv fn make_text(allocator: u64, text: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    @target(os: "macos")
+    priv fn find_value(dictionary: u64, key: u64) -> u64 = "CFDictionaryGetValue";
+    @target(os: "macos")
+    priv fn number_value(number: u64, kind: i64, mut into: i64) -> u8 = "CFNumberGetValue";
+    @target(os: "macos")
+    priv fn type_of(object: u64) -> u64 = "CFGetTypeID";
+    @target(os: "macos")
+    priv fn dictionary_type() -> u64 = "CFDictionaryGetTypeID";
+    @target(os: "macos")
+    priv fn number_type() -> u64 = "CFNumberGetTypeID";
+    @target(os: "macos")
+    priv fn release(object: u64) = "CFRelease";
 }
 
 /// The kernel's handles for this machine and this process. Asking for them again each time would
@@ -44,6 +76,12 @@ pub shareable extern service MacSys {
 pub struct MachPorts {
     host: u32 = 0
     task: u32 = 0
+}
+
+/// Asks for the handles, unless that happened before.
+pub fn MachPorts.open(mut ports: MachPorts) needs { MacSys } {
+    if !(std.os.target() is .MacOs) || ports.task != 0 { return }
+    ports = MachPorts { host: MacSys.host_port(), task: MacSys.task_port() }
 }
 
 /// `top` takes a quarter of a second of CPU time, so its figures are used for this long.
@@ -76,13 +114,7 @@ pub fn ps_commands() -> Vec<str> { ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", 
 pub fn top_memory() -> Vec<str> { ["/usr/bin/top", "-l", "1", "-F", "-stats", "pid,mem"].to_vec() }
 
 pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading needs { std.sys.Process, std.sys.Clock, MacSys } {
-    let info = run_or_empty([
-        "/usr/sbin/sysctl", "hw.memsize", "vm.loadavg", "vm.swapusage", "kern.boottime", "kern.hostname",
-    ].to_vec())
-    let memory = parse_sysctl_memory(info)
-    let pages = parse_vm_stat(run_or_empty(["/usr/bin/vm_stat"].to_vec()))
-    memory.available_kb = memory.total_kb.saturating_sub(pages.used_kb)
-    memory.cached_kb = pages.cached_kb
+    let memory = read_mac_memory(mut ports)
     let procs = parse_ps(run_or_empty(ps_processes()))
     // Right after `ps`, because the CPU times are from this moment and `top` can take a while.
     let clock = std.sys.Clock.now()
@@ -104,30 +136,13 @@ pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading n
             if footprints.by_pid.lookup(procs[i].pid) is .Some(kb) { procs[i].mem_kb = kb }
         }
     }
-    let hostname = sysctl_value(info, "kern.hostname")
     Reading {
-        ticks: read_core_ticks(mut ports), memory, load: parse_load(info),
-        uptime: (std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000).saturating_sub(parse_boot_time(info)),
-        host: hostname[0..hostname.find(".") ?? hostname.len()].clone(),
+        ticks: read_core_ticks(mut ports), memory, load: mac_load(),
+        uptime: (std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000).saturating_sub(mac_boot_time()),
+        host: mac_host(),
         // `ps` counts hundredths of a second and the clock counts nanoseconds.
         clock, clock_rate: 10_000_000, procs,
     }
-}
-
-/// The graphics processor as a whole. macOS doesn't tell how busy each of its cores is.
-@derive(Copy, Eq, Show)
-pub struct Gpu {
-    /// Permille of the whole GPU.
-    pub load: u64
-    /// 0 when the system doesn't tell.
-    pub cores: u64 = 0
-}
-
-/// Reads what the graphics driver tells about itself, which `ioreg` prints for every user. Gives
-/// nothing on Linux, and on a Mac without such a driver, such as a virtual one.
-pub fn read_gpu() -> Option<Gpu> needs { std.sys.Process } {
-    if !(std.os.target() is .MacOs) { return .None }
-    parse_ioreg_gpu(run_or_empty(["/usr/sbin/ioreg", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"].to_vec()))
 }
 
 pub fn read_macos_commands() -> Map<u64, str> needs { std.sys.Process } {
@@ -171,7 +186,7 @@ pub fn is_mac_installed(path: str) -> bool {
 
 pub fn read_core_ticks(mut ports: MachPorts) -> Vec<CpuTicks> needs { MacSys } {
     if !(std.os.target() is .MacOs) { return [] }
-    if ports.task == 0 { ports = MachPorts { host: MacSys.host_port(), task: MacSys.task_port() } }
+    ports.open()
     let cores: u32 = 0
     let at: u64 = 0
     let count: u32 = 0
@@ -283,82 +298,6 @@ priv fn after_words(line: str, count: u64) -> str {
         at = end
     }
     line[at..line.len()].trim().clone()
-}
-
-/// The value that `sysctl` prints for `name`.
-priv fn sysctl_value(text: str, name: str) -> str {
-    for line in text.lines() {
-        if line.starts_with("$name: ") { return line[name.len() + 2..line.len()].trim().clone() }
-    }
-    ""
-}
-
-/// The word after `label` and `=`, as in `used = 12.50M`.
-priv fn value_after(text: str, label: str) -> str {
-    let words = std.text.split_whitespace(text)
-    for i in 2..words.len() {
-        if words[i - 1] == "=" && words[i - 2] == label { return words[i].clone() }
-    }
-    ""
-}
-
-pub fn parse_sysctl_memory(text: str) -> Memory {
-    let swap = sysctl_value(text, "vm.swapusage")
-    Memory {
-        total_kb: (std.num.parse_u64(sysctl_value(text, "hw.memsize")) ?? 0) / 1024,
-        swap_total_kb: hundredths(value_after(swap, "total")) * 1024 / 100,
-        swap_free_kb: hundredths(value_after(swap, "free")) * 1024 / 100,
-    }
-}
-
-/// The load of the last 1, 5 and 15 minutes from `{ 1.50 1.60 1.70 }`.
-pub fn parse_load(text: str) -> str { words_from(sysctl_value(text, "vm.loadavg"), 1, 3) }
-
-/// The start of the system in Unix seconds, from `{ sec = 1700000000, usec = 5 }`.
-pub fn parse_boot_time(text: str) -> u64 { hundredths(value_after(sysctl_value(text, "kern.boottime"), "sec")) / 100 }
-
-@derive(Copy, Eq, Show)
-pub struct VmPages {
-    pub used_kb: u64
-    pub cached_kb: u64
-}
-
-/// The number that `ioreg` prints for `name`: `"name" = 20`, or `"name"=20` inside a list.
-priv fn ioreg_number(text: str, name: str) -> Option<u64> {
-    let key = "\"$name\""
-    let at = (try text.find(key)).ok()?
-    let rest = text[at + key.len()..text.len()].trim_start()
-    if !rest.starts_with("=") { return .None }
-    let digits = rest[1..rest.len()].trim_start()
-    let end: u64 = 0
-    while end < digits.len() && digits.byte(end) >= '0' && digits.byte(end) <= '9' { end += 1 }
-    (try std.num.parse_u64(digits[0..end])).ok()
-}
-
-pub fn parse_ioreg_gpu(text: str) -> Option<Gpu> {
-    let percent = ioreg_number(text, "Device Utilization %")?
-    .Some(Gpu { load: std.num.min(percent, 100) * 10, cores: ioreg_number(text, "gpu-core-count") ?? 0 })
-}
-
-/// Memory as Activity Monitor counts it. Used is app memory, wired memory and compressed memory, and
-/// cached is files and what apps said they can do without.
-pub fn parse_vm_stat(text: str) -> VmPages {
-    let page_kb: u64 = 16
-    let used: u64 = 0
-    let purgeable: u64 = 0
-    let files: u64 = 0
-    for line in text.lines() {
-        let words = std.text.split_whitespace(line)
-        if words.len() < 2 { continue }
-        for i in 1..words.len() {
-            if words[i] == "bytes)" { page_kb = (std.num.parse_u64(words[i - 1]) ?? 16_384) / 1024 }
-        }
-        let pages = hundredths(words[words.len() - 1]) / 100
-        if line.starts_with("Anonymous pages:") || line.starts_with("Pages wired down:") || line.starts_with("Pages occupied by compressor:") { used += pages }
-        if line.starts_with("Pages purgeable:") { purgeable = pages }
-        if line.starts_with("File-backed pages:") { files = pages }
-    }
-    VmPages { used_kb: used.saturating_sub(purgeable) * page_kb, cached_kb: (files + purgeable) * page_kb }
 }
 
 /// The name to show for a program: the app it belongs to, so that all the helpers of

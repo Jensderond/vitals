@@ -56,57 +56,6 @@ test "helpers count as the app they belong to" {
     assert mac_app_name("/Applications/Xcode.app/Contents/Developer/Toolchains/X.xctoolchain/usr/bin/clang") == "clang"
 }
 
-priv const SYSCTL: str = """
-    hw.memsize: 17179869184
-    vm.loadavg: { 1.52 2.01 2.20 }
-    vm.swapusage: total = 2048.00M  used = 1024.25M  free = 1023.75M  (encrypted)
-    kern.boottime: { sec = 1700000000, usec = 123456 } Tue Nov 14 23:13:20 2023
-    kern.hostname: MacBook-Pro.local
-    """
-
-test "sysctl gives memory, swap, load and boot time" {
-    let m = parse_sysctl_memory(SYSCTL)
-    assert m.total_kb == 16_777_216
-    assert m.swap_total_kb == 2_097_152 && m.swap_free_kb == 1_048_320
-    assert parse_load(SYSCTL) == "1.52 2.01 2.20"
-    assert parse_boot_time(SYSCTL) == 1_700_000_000
-    assert parse_load("") == "" && parse_boot_time("") == 0
-}
-
-test "used memory is app, wired and compressed memory" {
-    let text = """
-        Mach Virtual Memory Statistics: (page size of 16384 bytes)
-        Pages free:                               10000.
-        Pages active:                            200000.
-        Pages wired down:                         50000.
-        Pages purgeable:                           5000.
-        "Translation faults":                1234567890.
-        File-backed pages:                       100000.
-        Anonymous pages:                         200000.
-        Pages occupied by compressor:             30000.
-        """
-    assert parse_vm_stat(text) == VmPages { used_kb: 275_000 * 16, cached_kb: 105_000 * 16 }
-    assert parse_vm_stat("") == VmPages { used_kb: 0, cached_kb: 0 }
-}
-
-test "ioreg tells how busy the GPU is and how many cores it has" {
-    let text = """
-        +-o AGXAcceleratorG16X  <class AGXAcceleratorG16X, id 0x100000474, registered, matched, active, busy 0 (21188 ms), retain 69>
-            {
-              "PerformanceStatistics" = {"In use system memory (driver)"=0,"Tiler Utilization %"=12,"Renderer Utilization %"=36,"Device Utilization %"=37,"In use system memory"=16596992}
-              "model" = "Apple M4 Pro"
-              "gpu-core-count" = 20
-              "GPUConfigurationVariable" = {"num_gps"=8,"num_cores"=20}
-            }
-        """
-    assert parse_ioreg_gpu(text) == .Some(Gpu { load: 370, cores: 20 })
-    assert parse_ioreg_gpu("{\"Device Utilization %\"=250}") == .Some(Gpu { load: 1000, cores: 0 })
-    // A virtual Mac has a GPU that tells nothing.
-    for silent in ["", "\"gpu-core-count\" = 20", "\"Device Utilization %\"", "\"Device Utilization %\"=", "\"Device Utilization %\"=()"] {
-        assert parse_ioreg_gpu(silent) is .None
-    }
-}
-
 test "core ticks add up to the first entry" {
     let ticks = core_ticks([10u32, 5, 80, 5, 0, 0, 100, 0])
     assert ticks.len() == 3

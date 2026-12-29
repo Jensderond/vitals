@@ -191,16 +191,7 @@ test "network traffic counts each byte once" {
         tailscale0: 500 4 0 0 0 0 0 0 500 1 0 8 0 0 0 0
         """
     assert parse_net_dev(linux) == Traffic { received: 1020, sent: 307 }
-    let mac = """
-        Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll
-        lo0        16384 <Link#1>                          8000     0       9000     8000     0       9000     0
-        en0        1500  <Link#11>   a4:83:e7:00:00:01     5000     0    1000000     4000     0     200000     0
-        en0        1500  192.168.1     192.168.1.20        5000     -    1000000     4000     -     200000     -
-        en5        1500  <Link#12>                            3     0         50        4     0         60     0
-        utun3      1380  <Link#20>                          100     0      70000      100     0      70000     0
-        """
-    assert parse_netstat(mac) == Traffic { received: 1_000_050, sent: 200_060 }
-    assert parse_net_dev("") == Traffic {} && parse_netstat("") == Traffic {}
+    assert parse_net_dev("") == Traffic {}
 }
 
 test "disks leave out what isn't one, with the system disk first" {
@@ -214,27 +205,16 @@ test "disks leave out what isn't one, with the system disk first" {
         /dev/nvme0n1p2         900      500       350      59% /var/bind
         tank/data             5000       50      4950       1% /tank
         """
-    let disks = parse_df(linux, false)
+    let disks = parse_df(linux)
     assert [d.mount.clone() for d in disks] == ["/", "/tank", "/media/My Disk"]
     assert disks[0].used_kb == 500 && disks[0].total_kb == 900
     // In a container the system disk has no device.
-    assert parse_df("overlay 900 500 350 59% /\n", false).len() == 1
-    let mac = """
-        Filesystem     1024-blocks      Used Available Capacity  Mounted on
-        /dev/disk3s1s1   971350180  11000000 400000000     3%    /
-        /dev/disk3s5     971350180 550000000 400000000    58%    /System/Volumes/Data
-        map auto_home            0         0         0   100%    /System/Volumes/Data/home
-        /dev/disk5s1      17000000  16500000    500000    98%    /Library/Developer/CoreSimulator/Volumes/iOS_22F77
-        /dev/disk7s1      18000000  17500000    500000    98%    /private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime-v24.2.91016.19.pXtYQc
-        /dev/disk9s1       1000000    400000    600000    40%    /Volumes/My Disk
-        """
-    let volumes = parse_df(mac, true)
-    assert [d.mount.clone() for d in volumes] == ["/", "/Volumes/My Disk"] && volumes[0].used_kb == 571_350_180
-    assert parse_df("", false).len() == 0
+    assert parse_df("overlay 900 500 350 59% /\n").len() == 1
+    assert parse_df("").len() == 0
 }
 
 test "live disks and network make sense on this machine" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, MacSys } {
         let s = Sampler {}
         s.sample_devices(1_000_000_000)
         // Too soon after the last one to say anything about the rate.

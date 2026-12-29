@@ -1,0 +1,114 @@
+/// These run everywhere, on bytes laid out as the macOS kernel does.
+namespace vitals
+
+/// Writes `value` over `count` bytes, lowest first.
+priv fn put_number(mut bytes: Vec<u8>, at: u64, count: u64, value: u64) {
+    for i in 0..count { bytes[at + i] = ((value >> (i * 8)) & 0xFF).to_u8() }
+}
+
+priv fn put_text(mut bytes: Vec<u8>, at: u64, text: str) {
+    for i in 0..text.len() { bytes[at + i] = text.byte(i) }
+}
+
+test "numbers have their lowest byte first" {
+    let bytes: [u8] = [0x01, 0x02, 0x03, 0x04, 0, 0, 0, 0xFF]
+    assert little_endian(bytes, 0, 4) == 0x0403_0201
+    assert little_endian(bytes, 0, 8) == 0xFF00_0000_0403_0201
+    assert little_endian(bytes, 1, 2) == 0x0302
+    // An answer that is too short counts as no answer.
+    assert little_endian(bytes, 5, 4) == 0 && little_endian([], 0, 8) == 0
+}
+
+test "the load has two decimals" {
+    let bytes: Vec<u8> = Vec.filled(24, 0u8)
+    for (at, load) in [(0u64, 3113u64), (4, 4116), (8, 143)] { put_number(mut bytes, at, 4, load) }
+    // Without the number that counts as 1 there is nothing to tell.
+    assert load_text(bytes) == ""
+    put_number(mut bytes, 16, 8, 2048)
+    assert load_text(bytes) == "1.52 2.01 0.07"
+    assert load_text([]) == ""
+}
+
+test "used memory is app, wired and compressed memory" {
+    let words: [u32; 38] = [0u32; 38]
+    // Free and active pages, which don't count.
+    words[0] = 10_000
+    words[1] = 200_000
+    words[3] = 50_000
+    words[22] = 5000
+    words[32] = 30_000
+    words[34] = 100_000
+    words[35] = 200_000
+    assert vm_pages(words, 16) == VmPages { used_kb: 275_000 * 16, cached_kb: 105_000 * 16 }
+    assert vm_pages([0u32; 38], 16) == VmPages { used_kb: 0, cached_kb: 0 }
+}
+
+priv fn put_card(mut table: Vec<u8>, name: str, received: u64, sent: u64) {
+    let at = table.len()
+    for _ in 0..CARD_BYTES { table.push(0u8) }
+    put_text(mut table, at, name)
+    put_number(mut table, at + CARD_RECEIVED_AT, 8, received)
+    put_number(mut table, at + CARD_SENT_AT, 8, sent)
+}
+
+test "traffic counts only real network cards on macOS" {
+    let table: Vec<u8> = []
+    put_card(mut table, "lo0", 9000, 9000)
+    // More than fits in 32 bits.
+    put_card(mut table, "en0", 9_000_000_000, 200_000)
+    put_card(mut table, "en5", 50, 60)
+    put_card(mut table, "utun3", 70_000, 70_000)
+    assert parse_cards(table) == Traffic { received: 9_000_000_050, sent: 200_060 }
+    assert parse_cards([]) == Traffic {}
+}
+
+/// Adds a mount with sizes in blocks of 4 KiB.
+priv fn put_mount(mut list: Vec<u8>, source: str, mount: str, blocks: u64, free: u64, flags: u64 = MOUNT_IS_LOCAL) {
+    let at = list.len()
+    for _ in 0..MOUNT_BYTES { list.push(0u8) }
+    put_number(mut list, at, 4, 4096)
+    put_number(mut list, at + MOUNT_BLOCKS_AT, 8, blocks)
+    put_number(mut list, at + MOUNT_FREE_AT, 8, free)
+    put_number(mut list, at + MOUNT_FLAGS_AT, 4, flags)
+    put_text(mut list, at + MOUNT_PATH_AT, mount)
+    put_text(mut list, at + MOUNT_SOURCE_AT, source)
+}
+
+test "disks on macOS share their free space, and leave out what isn't one" {
+    let list: Vec<u8> = []
+    put_mount(mut list, "/dev/disk9s1", "/Volumes/My Disk", 1000, 600)
+    put_mount(mut list, "/dev/disk3s1s1", "/", 900_000, 400_000)
+    put_mount(mut list, "devfs", "/dev", 100, 0)
+    put_mount(mut list, "/dev/disk3s5", "/System/Volumes/Data", 900_000, 400_000)
+    put_mount(mut list, "map auto_home", "/System/Volumes/Data/home", 0, 0)
+    put_mount(mut list, "/dev/disk5s1", "/Library/Developer/CoreSimulator/Volumes/iOS_22F77", 17_000, 500)
+    put_mount(mut list, "/dev/disk7s1", "/private/var/run/com.apple.security.cryptexd/mnt/com.apple.iPhoneOS.SimulatorRuntime", 18_000, 500)
+    put_mount(mut list, "devices -- file:///Users/me/Data/", "/Users/me/Library/Developer/CoreDevice/DeviceFS", 5000, 5000)
+    put_mount(mut list, "/dev/disk9s1", "/Volumes/Again", 1000, 600)
+    put_mount(mut list, "/dev/disk8s1", "/Volumes/Larger", 2000, 0)
+    // A network drive, and one that doesn't know its size.
+    put_mount(mut list, "//me@nas/share", "/Volumes/share", 90_000, 100, 0)
+    put_mount(mut list, "/dev/disk6s1", "/Volumes/Unknown", std.u64.MAX, std.u64.MAX)
+    assert parse_mounts(list) == [
+        Disk { mount: "/", used_kb: 2_000_000, total_kb: 3_600_000 },
+        Disk { mount: "/Volumes/Larger", used_kb: 8000, total_kb: 8000 },
+        Disk { mount: "/Volumes/My Disk", used_kb: 1600, total_kb: 4000 },
+    ]
+    assert parse_mounts([]).len() == 0
+}
+
+test "a GPU that doesn't tell how busy it is doesn't show" {
+    assert gpu_figures(.Some(37), .Some(20)) == .Some(Gpu { load: 370, cores: 20 })
+    assert gpu_figures(.Some(250), .None) == .Some(Gpu { load: 1000, cores: 0 })
+    // A virtual Mac has a GPU that tells nothing.
+    assert gpu_figures(.None, .Some(20)) is .None
+}
+
+test "asking for the GPU twice in a row gives the same answer" {
+    provide { MacSys } {
+        // The driver would say 0 the second time.
+        let s = Sampler { gpu: .Some(Gpu { load: 0, cores: 20 }), gpu_answer: 370, gpu_at: 1_000_000_000 }
+        s.sample_gpu(1_100_000_000, true)
+        assert s.gpu == .Some(Gpu { load: 370, cores: 20 })
+    }
+}

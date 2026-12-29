@@ -1,0 +1,272 @@
+/// What the macOS kernel and the graphics driver tell about the machine as a whole: memory, load,
+/// network, disks and GPU. The processes are in `macos.blood`.
+///
+/// Programs such as `vm_stat` and `netstat` print the same figures. Starting one takes hundreds of times
+/// as long as asking the kernel, which counts when the graphs move twice a second.
+namespace vitals
+
+/// The number in `count` bytes from `at` on, lowest byte first, or 0 when `bytes` ends before that.
+pub fn little_endian(bytes: [u8], at: u64, count: u64) -> u64 {
+    if bytes.len() < at + count { return 0 }
+    let out: u64 = 0
+    for i in 0..count { out = out | (bytes[at + i].to_u64() << (i * 8)) }
+    out
+}
+
+/// The text from `at` up to the zero byte that ends it, in a field of `size` bytes.
+priv fn text_field(bytes: [u8], at: u64, size: u64) -> str {
+    let last = std.num.min(at + size, bytes.len())
+    let end = at
+    while end < last && bytes[end] != 0 { end += 1 }
+    if end == at { "" } else { std.text.from_utf8_lossy(bytes[at..end]) }
+}
+
+/// What `sysctl` prints for `name`, as the kernel stores it. Empty when the kernel doesn't tell.
+priv fn kernel_value(name: std.ffi.CStr) -> Vec<u8> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let bytes: Vec<u8> = Vec.filled(MAX_VALUE, 0u8)
+    let size = MAX_VALUE
+    if MacSys.value_by_name(name, mut bytes, mut size, 0, 0) != 0 { return [] }
+    bytes.slice(0, std.num.min(size, MAX_VALUE))
+}
+
+/// More than enough for a host name, which is the longest value.
+priv const MAX_VALUE: u64 = 256
+
+/// A value that is one number, which can have 4 or 8 bytes.
+priv fn kernel_number(name: std.ffi.CStr) -> u64 needs { MacSys } {
+    let bytes = kernel_value(name)
+    little_endian(bytes, 0, std.num.min(bytes.len(), 8))
+}
+
+/// The name of this machine without its domain.
+pub fn mac_host() -> str needs { MacSys } {
+    let bytes = kernel_value(c"kern.hostname")
+    let name = text_field(bytes, 0, bytes.len())
+    name[0..name.find(".") ?? name.len()].clone()
+}
+
+/// When the system started, in Unix seconds. That is the first half of a `struct timeval`.
+pub fn mac_boot_time() -> u64 needs { MacSys } { little_endian(kernel_value(c"kern.boottime"), 0, 8) }
+
+pub fn mac_load() -> str needs { MacSys } { load_text(kernel_value(c"vm.loadavg")) }
+
+/// The load of the last 1, 5 and 15 minutes from a `struct loadavg`: three numbers of 4 bytes, and at
+/// byte 16 what they count as 1.
+pub fn load_text(bytes: [u8]) -> str {
+    let one = little_endian(bytes, 16, 8)
+    if one == 0 { return "" }
+    let out = ""
+    for i in 0..3u64 {
+        let cents = (little_endian(bytes, i * 4, 4) * 100 + one / 2) / one
+        if i > 0 { out.push(" ") }
+        out.push("${cents / 100}.")
+        std.text.push_u64_pad_start(mut out, cents % 100, 2, std.text.Char('0'))
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct VmPages {
+    pub used_kb: u64
+    pub cached_kb: u64
+}
+
+priv const HOST_VM_INFO64: i32 = 4
+/// The length of `struct vm_statistics64` in words of 4 bytes, up to the last figure that every
+/// supported macOS has.
+priv const VM_WORDS: u32 = 38
+/// Where its figures are, all in pages.
+priv const WIRED_WORD: u64 = 3
+priv const PURGEABLE_WORD: u64 = 22
+priv const COMPRESSOR_WORD: u64 = 32
+priv const FILES_WORD: u64 = 34
+priv const APPS_WORD: u64 = 35
+
+/// Memory as Activity Monitor counts it. Used is app memory, wired memory and compressed memory, and
+/// cached is files and what apps said they can do without.
+pub fn vm_pages(words: [u32], page_kb: u64) -> VmPages {
+    let purgeable = words[PURGEABLE_WORD].to_u64()
+    let used = words[APPS_WORD].to_u64() + words[WIRED_WORD].to_u64() + words[COMPRESSOR_WORD].to_u64()
+    VmPages { used_kb: used.saturating_sub(purgeable) * page_kb, cached_kb: (words[FILES_WORD].to_u64() + purgeable) * page_kb }
+}
+
+/// The kernel gives an app that asks many times a second the same answer for up to a second.
+priv fn read_vm_pages(mut ports: MachPorts) -> VmPages needs { MacSys } {
+    let words: [u32; 38] = [0u32; 38]
+    if !(std.os.target() is .MacOs) { return vm_pages(words, 0) }
+    ports.open()
+    let count = VM_WORDS
+    // On failure the words stay 0.
+    let _ = MacSys.vm_statistics(ports.host, HOST_VM_INFO64, mut words, mut count)
+    vm_pages(words, kernel_number(c"hw.pagesize") / 1024)
+}
+
+pub fn read_mac_memory(mut ports: MachPorts) -> Memory needs { MacSys } {
+    let total_kb = kernel_number(c"hw.memsize") / 1024
+    let pages = read_vm_pages(mut ports)
+    // A `struct xsw_usage`, which starts with the total and what is free.
+    let swap = kernel_value(c"vm.swapusage")
+    Memory {
+        total_kb, available_kb: total_kb.saturating_sub(pages.used_kb), cached_kb: pages.cached_kb,
+        swap_total_kb: little_endian(swap, 0, 8) / 1024, swap_free_kb: little_endian(swap, 8, 8) / 1024,
+    }
+}
+
+/// The path to the table of all network cards: `CTL_NET`, `PF_LINK`, `NETLINK_GENERIC`,
+/// `IFMIB_IFALLDATA`, 0 and `IFDATA_GENERAL`. Other ways to ask, such as `getifaddrs`, give a program
+/// that doesn't run as root only the low 32 bits of the counters, so those start over every 4 GiB.
+priv const CARD_TABLE: [i32; 6] = [4, 18, 0, 3, 0, 1]
+/// The size of a `struct ifmibdata`, and where its figures are.
+pub const CARD_BYTES: u64 = 180
+priv const CARD_NAME_BYTES: u64 = 16
+pub const CARD_RECEIVED_AT: u64 = 116
+pub const CARD_SENT_AT: u64 = 124
+
+/// Adds up the network cards in the kernel's table.
+pub fn parse_cards(table: [u8]) -> Traffic {
+    let sum = Traffic {}
+    for i in 0..table.len() / CARD_BYTES {
+        let at = i * CARD_BYTES
+        if !is_network_card(text_field(table, at, CARD_NAME_BYTES)) { continue }
+        sum.received += little_endian(table, at + CARD_RECEIVED_AT, 8)
+        sum.sent += little_endian(table, at + CARD_SENT_AT, 8)
+    }
+    sum
+}
+
+/// Far more cards than a Mac has. With even more, the kernel refuses and the network shows nothing.
+priv const MAX_CARDS: u64 = 256
+
+pub fn read_mac_traffic() -> Traffic needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return Traffic {} }
+    let path = CARD_TABLE
+    let size = MAX_CARDS * CARD_BYTES
+    let table: Vec<u8> = Vec.filled(size, 0u8)
+    if MacSys.value(path, 6, mut table, mut size, 0, 0) != 0 { return Traffic {} }
+    parse_cards(table.view_of()[0..std.num.min(size, table.len())])
+}
+
+/// The size of a `struct statfs`, and where its figures are.
+pub const MOUNT_BYTES: u64 = 2168
+pub const MOUNT_BLOCKS_AT: u64 = 8
+pub const MOUNT_FREE_AT: u64 = 24
+pub const MOUNT_FLAGS_AT: u64 = 64
+pub const MOUNT_PATH_AT: u64 = 88
+pub const MOUNT_SOURCE_AT: u64 = 1112
+priv const MOUNT_TEXT_BYTES: u64 = 1024
+/// `MNT_LOCAL`, which network drives lack.
+pub const MOUNT_IS_LOCAL: u64 = 0x1000
+
+/// The size of `blocks` in KiB. A drive that doesn't know its size can say -1, which counts as 0.
+priv fn blocks_kb(blocks: u64, block_bytes: u64) -> u64 {
+    if blocks > std.u64.MAX / std.num.max(block_bytes, 1) { 0 } else { blocks * block_bytes / 1024 }
+}
+
+/// Reads the kernel's list of mounts, in the order of `sort_disks`.
+///
+/// The volumes of one disk share its free space, so everything that isn't free counts as used. The
+/// volumes that make up the system would all show the same.
+pub fn parse_mounts(list: [u8]) -> Vec<Disk> {
+    let out: Vec<Disk> = []
+    let seen: Set<str> = Set.new()
+    for i in 0..list.len() / MOUNT_BYTES {
+        let at = i * MOUNT_BYTES
+        if little_endian(list, at + MOUNT_FLAGS_AT, 4) & MOUNT_IS_LOCAL == 0 { continue }
+        let block_bytes = little_endian(list, at, 4)
+        let total_kb = blocks_kb(little_endian(list, at + MOUNT_BLOCKS_AT, 8), block_bytes)
+        let free_kb = blocks_kb(little_endian(list, at + MOUNT_FREE_AT, 8), block_bytes)
+        let source = text_field(list, at + MOUNT_SOURCE_AT, MOUNT_TEXT_BYTES)
+        let mount = text_field(list, at + MOUNT_PATH_AT, MOUNT_TEXT_BYTES)
+        add_disk(mut out, mut seen, source, Disk { mount, used_kb: total_kb.saturating_sub(free_kb), total_kb })
+    }
+    sort_disks(mut out)
+    out
+}
+
+/// `MNT_NOWAIT`: take the figures that the kernel has, which are at most a few seconds old. Asking each
+/// drive for new ones could wait forever for a network drive that is gone.
+priv const NO_WAIT: i32 = 2
+/// The kernel leaves out the mounts that don't fit. The system disk always comes first.
+priv const MAX_MOUNTS: u64 = 128
+
+pub fn read_mac_disks() -> Vec<Disk> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return [] }
+    let size = MAX_MOUNTS * MOUNT_BYTES
+    let list: Vec<u8> = Vec.filled(size, 0u8)
+    let count = MacSys.mounts(mut list, size.to_i32(), NO_WAIT)
+    parse_mounts(list.view_of()[0..std.num.clamp(count, 0, MAX_MOUNTS.to_i32()).to_u64() * MOUNT_BYTES])
+}
+
+/// The graphics processor as a whole. macOS doesn't tell how busy each of its cores is.
+@derive(Copy, Eq, Show)
+pub struct Gpu {
+    /// Permille of the whole GPU.
+    pub load: u64
+    /// 0 when the system doesn't tell.
+    pub cores: u64 = 0
+}
+
+/// Reads what the graphics driver tells about itself, which any program may ask. Gives nothing on
+/// Linux, and on a Mac without such a driver, such as a virtual one.
+pub fn read_gpu() -> Option<Gpu> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let drivers: u32 = 0
+    // This releases the dictionary of `services_named` too, also when it fails.
+    if MacSys.find_services(0, MacSys.services_named(c"IOAccelerator"), mut drivers) != 0 { return .None }
+    let gpu: Option<Gpu> = .None
+    while gpu is .None {
+        let driver = MacSys.next_service(drivers)
+        if driver == 0 { break }
+        gpu = read_driver(driver)
+        let _ = MacSys.release_service(driver)
+    }
+    let _ = MacSys.release_service(drivers)
+    gpu
+}
+
+priv fn read_driver(driver: u32) -> Option<Gpu> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let figures = driver_property(driver, c"PerformanceStatistics")
+    let percent: Option<u64> = .None
+    if figures != 0 {
+        // Looking up a key in anything but a dictionary would crash.
+        if MacSys.type_of(figures) == MacSys.dictionary_type() {
+            let key = MacSys.make_text(0, c"Device Utilization %", UTF8)
+            // The dictionary keeps owning what it finds, so only the dictionary is released.
+            percent = whole_number(MacSys.find_value(figures, key))
+            MacSys.release(key)
+        }
+        MacSys.release(figures)
+    }
+    let count = driver_property(driver, c"gpu-core-count")
+    let cores = whole_number(count)
+    if count != 0 { MacSys.release(count) }
+    gpu_figures(percent, cores)
+}
+
+/// `percent` is how busy the GPU is. Without that there is nothing to show.
+pub fn gpu_figures(percent: Option<u64>, cores: Option<u64>) -> Option<Gpu> {
+    .Some(Gpu { load: std.num.min(percent?, 100) * 10, cores: cores ?? 0 })
+}
+
+/// `kCFStringEncodingUTF8` and `kCFNumberSInt64Type`.
+priv const UTF8: u32 = 0x0800_0100
+priv const SIGNED_64: i64 = 4
+
+/// A property of a driver, which the caller has to release, or 0 when the driver doesn't have it.
+priv fn driver_property(driver: u32, name: std.ffi.CStr) -> u64 needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return 0 }
+    let key = MacSys.make_text(0, name, UTF8)
+    let value = MacSys.copy_property(driver, key, 0, 0)
+    MacSys.release(key)
+    value
+}
+
+/// The value of a `CFNumber`, unless `object` is 0, something else, or below 0.
+priv fn whole_number(object: u64) -> Option<u64> needs { MacSys } {
+    if !(std.os.target() is .MacOs) { return .None }
+    if object == 0 || MacSys.type_of(object) != MacSys.number_type() { return .None }
+    let value: i64 = 0
+    if MacSys.number_value(object, SIGNED_64, mut value) == 0 || value < 0 { .None } else { .Some(value.to_u64()) }
+}

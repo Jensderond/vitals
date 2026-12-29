@@ -2,21 +2,6 @@
 /// the machine it runs on.
 namespace vitals
 
-test "ps lines keep names with spaces" {
-    let procs = parse_ps("""
-            1 Ss    21344  12:34.56     0 30-04:00:00 /sbin/launchd
-          412 S    250000   0:01.23   501    01:02:03 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
-          500 R+     1200   0:00.00   501       00:00 /bin/ps
-        12345 U         0 1-02:03:04   501       00:42 -zsh
-        """)
-    assert procs.len() == 3
-    assert procs[0].pid == 1 && procs[0].state == "S" && procs[0].mem_kb == 21344 && procs[0].time == 75_456
-    assert procs[1].comm == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    assert procs[1].time == 123 && procs[1].uid == 501
-    assert procs[0].age == 30 * 86_400 + 4 * 3600 && procs[1].age == 3723 && procs[2].age == 42
-    assert procs[2].time == 9_378_400
-}
-
 test "cpu times also parse with a decimal comma" {
     assert parse_cpu_time("0:01,23") == 123
     assert parse_cpu_time("125:10.00") == 751_000
@@ -39,12 +24,6 @@ test "top gives memory in every unit" {
     assert memory.get(190)? == 1486 * 1024
     assert memory.get(164)? == 3024
     assert memory.get(77)? == 2 * 1_048_576
-}
-
-test "commands keep their arguments" {
-    let commands = parse_ps_commands("    1 /sbin/launchd\n  412 /usr/bin/node  x.js --port 80\n")
-    assert commands.get(412)? == "/usr/bin/node  x.js --port 80"
-    assert commands.len() == 2
 }
 
 test "helpers count as the app they belong to" {
@@ -77,11 +56,6 @@ test "a live reading makes sense on this machine" {
         let found = false
         for p in s.procs { if p.pid == own { found = p.mem_kb > 0 && p.name.len() > 0 } }
         assert found
-        // `ps` runs on Linux too, so this covers running it and reading what it prints.
-        let listed = false
-        for p in parse_ps(run_or_empty(ps_processes())) { if p.pid == own { listed = p.mem_kb > 0 } }
-        assert listed
-        assert read_macos_commands().contains(own)
     } }
 }
 

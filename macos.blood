@@ -1,11 +1,11 @@
 /// Takes a reading on macOS. The figures of the machine as a whole are in `macos_kernel.blood`.
 ///
-/// The process list comes from `ps`, because macOS lets only `ps` and root see the CPU time of other
-/// users' processes, such as `WindowServer`. The load of each core comes from the kernel.
+/// The process list is in `macos_procs.blood`. The load of each core comes from the kernel.
 ///
 /// The memory that `ps` prints is not what Activity Monitor shows: it leaves out graphics memory and
-/// counts mapped files. The kernel tells the right figure for the user's own processes, and for others
-/// through its ledger (see ledger.blood). If it doesn't, that part comes from `top`, which runs as root.
+/// counts mapped files. The kernel tells the right figure for the user's own processes, and for others,
+/// such as `WindowServer`, through its ledger (see `ledger.blood`). If it doesn't, that part comes from
+/// `top`, which runs as root.
 namespace vitals
 
 /// What `proc_pid_rusage` fills in: `struct rusage_info_v0`, 12 words of 8 bytes.
@@ -68,6 +68,10 @@ pub shareable extern service MacSys {
     priv fn number_type() -> u64 = "CFNumberGetTypeID";
     @target(os: "macos")
     priv fn release(object: u64) = "CFRelease";
+    @target(os: "macos")
+    priv fn pid_info(pid: i32, flavor: i32, about: u64, @ptr mut into: [u8], bytes: i32) -> i32 = "proc_pidinfo";
+    @target(os: "macos")
+    priv fn timebase(mut into: Timebase) -> i32 = "mach_timebase_info";
 }
 
 /// The kernel's handles for this machine and this process. Asking for them again each time would
@@ -103,30 +107,13 @@ pub fn run_or_empty(argv: Vec<str>) -> str needs { std.sys.Process } {
     match output { .Some(done) => std.text.from_utf8_lossy(done.stdout), .None => "" }
 }
 
-/// `-ww` keeps long lines whole. Each column has its own `-o`, because macOS takes everything after
-/// `=` as the title of that column.
-pub fn ps_processes() -> Vec<str> {
-    ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", "state=", "-o", "rss=", "-o", "time=", "-o", "uid=", "-o", "etime=", "-o", "comm="].to_vec()
-}
-
-pub fn ps_commands() -> Vec<str> { ["/bin/ps", "-ww", "-A", "-o", "pid=", "-o", "args="].to_vec() }
-
 pub fn top_memory() -> Vec<str> { ["/usr/bin/top", "-l", "1", "-F", "-stats", "pid,mem"].to_vec() }
 
-pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading needs { std.sys.Process, std.sys.Clock, MacSys, Ledger } {
+pub fn read_macos(mut ports: MachPorts, mut list: ProcList, mut footprints: Footprints) -> Reading needs { std.sys.Process, std.sys.Clock, MacSys, Ledger } {
     let memory = read_mac_memory(mut ports)
-    let procs = parse_ps(run_or_empty(ps_processes()))
-    // Right after `ps`, because the CPU times are from this moment and `top` can take a while.
+    let procs = read_procs(mut list)
     let clock = std.sys.Clock.now()
-    let others: Vec<u64> = []
-    for i in 0..procs.len() {
-        if read_rusage(procs[i].pid) is .Some(info) {
-            procs[i].mem_kb = info.words[FOOTPRINT_WORD] / 1024
-            procs[i].start = info.words[START_WORD]
-        } else {
-            others.push(i)
-        }
-    }
+    let others = [i for i in 0..procs.len() if procs[i].start == 0]
     if others.len() > 0 && !fill_footprints(mut procs, others) {
         if footprints.read_at == 0 || clock.saturating_sub(footprints.read_at) >= FOOTPRINTS_NS {
             footprints.by_pid = parse_top_memory(run_or_empty(top_memory()))
@@ -140,13 +127,8 @@ pub fn read_macos(mut ports: MachPorts, mut footprints: Footprints) -> Reading n
         ticks: read_core_ticks(mut ports), memory, load: mac_load(),
         uptime: (std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000_000).saturating_sub(mac_boot_time()),
         host: mac_host(),
-        // `ps` counts hundredths of a second and the clock counts nanoseconds.
-        clock, clock_rate: 10_000_000, procs,
+        procs,
     }
-}
-
-pub fn read_macos_commands() -> Map<u64, str> needs { std.sys.Process } {
-    parse_ps_commands(run_or_empty(ps_commands()))
 }
 
 /// What the kernel tells about a process, such as the memory figure that Activity Monitor shows. This
@@ -239,26 +221,6 @@ pub fn parse_cpu_time(text: str) -> u64 {
     days * 8_640_000 + total
 }
 
-/// Reads the lines of `ps_processes`. The name comes last because it can contain spaces.
-pub fn parse_ps(text: str) -> Vec<ProcReading> {
-    let out: Vec<ProcReading> = []
-    for line in text.lines() {
-        let words = std.text.split_whitespace(line)
-        if words.len() < 7 { continue }
-        let pid = std.num.parse_u64(words[0]) ?? 0
-        let comm = after_words(line, 6)
-        // `ps` lists itself, and is gone by the time anybody reads this.
-        if pid == 0 || comm == "/bin/ps" || comm == "ps" { continue }
-        out.push(ProcReading {
-            pid, comm, state: words[1][0..1].clone(), time: parse_cpu_time(words[3]),
-            mem_kb: std.num.parse_u64(words[2]) ?? 0, uid: std.num.parse_u64(words[4]) ?? 0,
-            // The same format as the CPU time, without the decimals.
-            age: parse_cpu_time(words[5]) / 100,
-        })
-    }
-    out
-}
-
 /// A size that `top` prints, in KiB: `1486M+`, `3024K` or `0B`. The sign tells whether it changed.
 priv fn top_size_kb(text: str) -> u64 {
     let size = hundredths(text) / 100
@@ -276,16 +238,6 @@ pub fn parse_top_memory(text: str) -> Map<u64, u64> {
         let pid = std.num.parse_u64(words[0]) ?? 0
         let kb = top_size_kb(words[1])
         if in_table && pid > 0 && kb > 0 { out.insert(pid, kb) }
-    }
-    out
-}
-
-/// Reads the lines of `ps_commands`.
-pub fn parse_ps_commands(text: str) -> Map<u64, str> {
-    let out: Map<u64, str> = Map.new()
-    for line in text.lines() {
-        let pid = std.num.parse_u64(first_word(line)) ?? 0
-        if pid > 0 { out.insert(pid, after_words(line, 1)) }
     }
     out
 }

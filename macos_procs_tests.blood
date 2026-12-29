@@ -1,0 +1,180 @@
+/// Tests for the process list of macOS. The last ones compare the kernel with `ps` on the Mac they run
+/// on, and do nothing on Linux.
+namespace vitals
+
+test "ps lines keep names with spaces" {
+    let procs = parse_ps("""
+            1 Ss    21344  12:34.56     0 30-04:00:00 /sbin/launchd
+          412 S    250000   0:01.23   501    01:02:03 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+        12345 U         0 1-02:03:04   501       00:42 -zsh
+        """)
+    assert procs.len() == 3
+    assert procs[0].pid == 1 && procs[0].state == "S" && procs[0].mem_kb == 21344 && procs[0].time == 754_560_000_000
+    assert procs[1].comm == "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    assert procs[1].time == 1_230_000_000 && procs[1].uid == 501
+    assert procs[0].age == 30 * 86_400 + 4 * 3600 && procs[1].age == 3723 && procs[2].age == 42
+    assert procs[2].time == 93_784_000_000_000
+}
+
+test "ps lines without names are whole lines" {
+    let procs = parse_ps("    1 Ss    21344  12:34.56     0 30-04:00:00\n  875 ?s        0   0:00.00   499 04-09:03:31\n")
+    assert procs.len() == 2
+    assert procs[0].comm == "" && procs[0].age == 30 * 86_400 + 4 * 3600
+    assert procs[1].state == "?" && procs[1].time == 0 && procs[1].uid == 499
+}
+
+test "commands keep their arguments" {
+    let commands = parse_ps_commands("    1 /sbin/launchd\n  412 /usr/bin/node  x.js --port 80\n")
+    assert commands.get(412)? == "/usr/bin/node  x.js --port 80"
+    assert commands.len() == 2
+}
+
+test "ps gets asked about these processes only, or about all" {
+    assert std.text.join(ps_commands([1, 875]), " ") == "/bin/ps -ww -o pid= -o args= -p 1,875"
+    assert std.text.join(ps_commands([]), " ") == "/bin/ps -ww -o pid= -o args= -A"
+    assert !ps_processes([1], false).contains("comm=") && ps_processes([1], true).contains("comm=")
+}
+
+/// A row of the process table, with zeros in every field that vitals doesn't read.
+priv fn table_row(pid: u8, status: u8, name: str) -> Vec<u8> {
+    let row = Vec.filled<u8>(648, 0u8)
+    // Started 256 seconds into 1970.
+    row[1] = 1
+    row[36] = status
+    row[40] = pid
+    // User 501.
+    row[420] = 245
+    row[421] = 1
+    let bytes: [u8] = name
+    for i in 0..bytes.len() { row[243 + i] = bytes[i] }
+    row
+}
+
+test "the process table gives a process per row" {
+    let table = table_row(7, 2, "Google Chrome He")
+    table.append_cloned(table_row(8, 5, "sh"))
+    let rows = parse_proc_table(table)
+    assert rows.len() == 2
+    assert rows[0] == ProcRow { pid: 7, uid: 501, started: 256, status: 2, name: "Google Chrome He" }
+    assert rows[1].pid == 8 && rows[1].status == 5 && rows[1].name == "sh"
+    assert parse_proc_table([]).len() == 0
+    // Half a row means that rows have another size.
+    table.push(0)
+    assert parse_proc_table(table).len() == 0
+}
+
+test "a table that is wrong about vitals itself isn't trusted" {
+    let rows = parse_proc_table(table_row(7, 2, "vitals"))
+    assert is_sound(rows, 7, 501)
+    assert !is_sound(rows, 8, 501) && !is_sound(rows, 7, 0) && !is_sound([], 7, 501)
+    assert !is_sound(parse_proc_table(table_row(7, 2, "")), 7, 501)
+}
+
+/// What the kernel gives for a program with these arguments and an environment.
+priv fn args_of(count: u8, text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = [count, 0, 0, 0].to_vec()
+    bytes.append_cloned(std.bytes.of_str(text))
+    bytes
+}
+
+test "arguments join into a command line without the environment" {
+    let node = args_of(3, "/usr/local/bin/node\0\0\0\0\0node\0my app.js\0--port=80\0HOME=/Users/me\0")
+    assert parse_args(node) == .Some(("node", "node my app.js --port=80"))
+    assert parse_args(args_of(1, "/bin/zsh\0\0-zsh\0TERM=xterm\0")) == .Some(("-zsh", "-zsh"))
+    // Empty arguments count too.
+    assert parse_args(args_of(4, "/bin/x\0x\0\0y\0\0A=1\0")) == .Some(("x", "x  y "))
+    // Cut off in the middle, or nothing there.
+    assert parse_args(args_of(9, "/bin/x\0x\0lo")) == .Some(("x", "x lo"))
+    assert parse_args(args_of(0, "/bin/x\0")) is .None && parse_args([]) is .None
+}
+
+test "a process has the busiest state of its threads" {
+    assert [thread_rank(s) for s in [1u64, 4, 3, 2, 5, 9]] == [0u64, 1, 2, 3, 4, 5]
+}
+
+priv fn reading(start: u64, time: u64, clock: u64) -> ProcReading {
+    ProcReading { pid: 9, start, comm: "x", state: "R", time, clock, mem_kb: 1, age: 1 }
+}
+
+priv fn earlier(start: u64, state: str, ticks: u64, clock: u64) -> Proc {
+    Proc { pid: 9, start, comm: "x", name: "x", command: "x", state: state.clone(), threads: 0, ticks, clock, cpu: 0, mem_kb: 1, shared_kb: 0, age: 1, own: true }
+}
+
+test "CPU usage counts only the time between two readings of the same process" {
+    assert cpu_since(earlier(5, "R", 1000, 4000), reading(5, 1500, 5000), 1) == 500
+    assert cpu_since(earlier(5, "R", 1000, 4000), reading(5, 1500, 4500), 1) == 1000
+    // It went to another user, who has no start time, or the PID went to another process.
+    assert cpu_since(earlier(5, "R", 1000, 4000), reading(0, 900_000, 5000), 1) == 0
+    assert cpu_since(earlier(0, "R", 1000, 4000), reading(5, 900_000, 5000), 1) == 0
+    // `ps` couldn't tell its CPU time before, or can't now.
+    assert cpu_since(earlier(0, "?", 0, 4000), reading(0, 900_000, 5000), 1) == 0
+    assert cpu_since(earlier(0, "S", 900_000, 4000), reading(0, 0, 5000), 1) == 0
+}
+
+priv fn is_mac() -> bool { std.os.target() is .MacOs }
+
+test "the kernel and ps tell the same about vitals and about the system" {
+    if !is_mac() { return }
+    provide { std.sys.Host, MacSys } {
+        let own = std.sys.Process.pid().to_u64()
+        let list = ProcList {}
+        let told = parse_ps(run_or_empty(ps_processes([1, own], true)))
+        let commands = parse_ps_commands(run_or_empty(ps_commands([1, own])))
+        assert told.len() == 2
+        // The second reading takes the names from the first.
+        for _ in 0..2 {
+            let procs = read_procs(mut list)
+            assert procs.len() > 20
+            for expected in told {
+                let same = [p.clone() for p in procs if p.pid == expected.pid]
+                assert same.len() == 1
+                let p = same[0]
+                assert p.uid == expected.uid && p.comm == expected.comm && p.args == commands.get(p.pid)?
+                assert p.age + 1 >= expected.age && p.age <= expected.age + 5
+                // `ps` rounds to hundredths of a second, and the two don't count exactly alike.
+                assert p.time + 30_000_000 >= expected.time && p.time < expected.time + 5_000_000_000
+                assert p.start == macos_start(p.pid) && p.clock > 0
+            }
+        }
+    }
+}
+
+test "only a process with a start time can be stopped" {
+    if !is_mac() { return }
+    provide { std.sys.Host, MacSys, Signals } {
+        for p in read_procs(mut ProcList {}) {
+            let start = macos_start(p.pid)
+            // The kernel refuses to tell about these, so vitals refuses to stop them.
+            if p.start == 0 { assert start == 0 && send_stop(p.pid, p.start, false) == .Refused } else { assert start == p.start || start == 0 }
+        }
+    }
+}
+
+test "a process that ps left out makes it list all of them" {
+    if !is_mac() { return }
+    provide { std.sys.Host, MacSys } {
+        // Too little room for every process, so this also covers asking again with more.
+        let few: u64 = 100
+        let rows = [row.clone() for row in read_proc_table(mut few) if row.pid == 1]
+        assert rows.len() == 1 && is_there(rows[0])
+        for bad in [["/usr/bin/false"].to_vec(), ps_processes([std.sys.Process.pid().to_u64()], false)] {
+            let told = ask_ps_about(rows, bad)
+            assert told.len() > 20 && told.get(1)?.time > 0 && told.get(1)?.comm == "/sbin/launchd"
+        }
+        // One that ended is no reason for that.
+        let gone = ProcRow { pid: 1, uid: 0, started: 5, status: 2, name: "launchd" }
+        assert !is_there(gone) && ask_ps_about([gone], ["/usr/bin/false"].to_vec()).len() == 0
+    }
+}
+
+test "without the process table everything comes from ps" {
+    if !is_mac() { return }
+    provide { std.sys.Host, MacSys } {
+        let own = std.sys.Process.pid().to_u64()
+        let procs = read_procs_from_ps(mut ProcList {})
+        let found = [p.clone() for p in procs if p.pid == own]
+        assert found.len() == 1 && found[0].start == macos_start(own) && found[0].args.len() > 0 && found[0].clock > 0
+        assert [p.pid for p in procs if p.pid == 1].len() == 1
+        for p in procs { assert p.comm != "/bin/ps" }
+    }
+}

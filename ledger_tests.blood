@@ -76,8 +76,9 @@ test "only a refusal for every process means that the ledger is no use" {
 /// Whether a reading runs `top`, and gets the memory of other users' processes from it.
 priv fn asks_top() -> bool needs { std.sys.Process, std.sys.Clock, MacSys, Ledger } {
     let ports = MachPorts {}
+    let list = ProcList {}
     let footprints = Footprints {}
-    let r = read_macos(mut ports, mut footprints)
+    let r = read_macos(mut ports, mut list, mut footprints)
     if footprints.read_at == 0 { return false }
     for p in r.procs { if p.pid == 1 { return footprints.by_pid.lookup(1) == .Some(p.mem_kb) } }
     false

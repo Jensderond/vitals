@@ -4,10 +4,10 @@ Package {
     version: "0.6.0"
     entry: "vitals.main"
     toolchain: "0.0.26"
-    // The macOS calls in macos.blood, macos_kernel.blood and ledger.blood, and `kill` in stop.blood.
+    // The macOS calls in macos.blood, macos_kernel.blood, macos_procs.blood and ledger.blood, and `kill` in stop.blood.
     ffi: Ffi {
         symbols: [
-            "mach_host_self", "task_self_trap", "host_processor_info", "vm_read_overwrite", "vm_deallocate", "proc_pid_rusage", "proc_pidpath",
+            "mach_host_self", "task_self_trap", "host_processor_info", "vm_read_overwrite", "vm_deallocate", "proc_pid_rusage", "proc_pidpath", "proc_pidinfo", "mach_timebase_info",
             "sysctlbyname", "sysctl", "host_statistics64", "getfsstat",
             "IOServiceMatching", "IOServiceGetMatchingServices", "IOIteratorNext", "IORegistryEntryCreateCFProperty", "IOObjectRelease",
             "CFStringCreateWithCString", "CFDictionaryGetValue", "CFNumberGetValue", "CFGetTypeID", "CFDictionaryGetTypeID", "CFNumberGetTypeID", "CFRelease",

@@ -39,6 +39,8 @@ pub fn read_linux() -> Reading needs { std.sys.Fs } {
     let ticks = parse_cpu(read_or_empty("/proc/stat"))
     let uptime = first_word(read_or_empty("/proc/uptime"))
     let uptime_seconds = std.num.parse_u64(uptime[0..uptime.find(".") ?? 0]) ?? 0
+    // Processes and cores count the same ticks, and all cores together count one per core.
+    let clock = if ticks.len() > 0 { ticks[0].total } else { 0 }
     let page_kb = parse_page_kb(read_or_empty("/proc/self/smaps"))
     let procs: Vec<ProcReading> = []
     for entry in std.sys.Fs.list("/proc") ?? [] {
@@ -48,7 +50,7 @@ pub fn read_linux() -> Reading needs { std.sys.Fs } {
         let (resident, shared) = parse_statm(read_or_empty("/proc/$pid/statm"))
         procs.push(ProcReading {
             pid, start: stat.start, comm: stat.comm.clone(), state: stat.state.clone(),
-            threads: stat.threads, time: stat.ticks, kernel: stat.kernel,
+            threads: stat.threads, time: stat.ticks, clock, kernel: stat.kernel,
             mem_kb: resident * page_kb, shared_kb: shared * page_kb,
             age: uptime_seconds.saturating_sub(stat.start / TICKS_PER_SECOND),
         })
@@ -58,8 +60,6 @@ pub fn read_linux() -> Reading needs { std.sys.Fs } {
         load: words_from(read_or_empty("/proc/loadavg"), 0, 3),
         uptime: uptime_seconds,
         host: first_word(read_or_empty("/proc/sys/kernel/hostname")),
-        // Processes and cores count the same ticks, and all cores together count one per core.
-        clock: if ticks.len() > 0 { ticks[0].total } else { 0 },
         clock_rate: std.num.max(ticks.len(), 2) - 1,
         ticks, procs,
     }

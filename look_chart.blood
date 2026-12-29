@@ -9,7 +9,7 @@ priv const SQUARE_ROWS: u64 = 4
 priv struct Trace {
     history: Vec<u64>
     max: u64
-    ink: tui.Color
+    ink: ui.tokens.PackedColor
 }
 
 /// The dots of a line through `values` in one character, for each character of each line of text.
@@ -45,7 +45,7 @@ priv fn draw_paper(mut v: tui.View<Msg>, skin: Skin, label: str, traces: Vec<Tra
             let b = Brush {}
             for x in 0..width {
                 // In `Blood` it is wet below the first line.
-                let ground = if skin.look == .Blood && y * 4 + 3 > surface[x] { skin.panel } else { tui.Color {} }
+                let ground = if skin.look == .Blood && y * 4 + 3 > surface[x] { skin.panel } else { ui.tokens.PackedColor.default() }
                 if y == 0 && x < label.len() { b.add(mut v, label.byte(x).to_u32(), skin.ink, ground, true); continue }
                 let dots: u32 = 0
                 let ink = skin.track
@@ -71,14 +71,14 @@ priv fn surface_at(cells: Vec<Vec<u32>>, x: u64, height: u64) -> u64 {
 }
 
 /// The color of the first line. In `Blood` it dries up: bright where it is new and dark where it is old.
-priv fn trace_ink(skin: Skin, x: u64, width: u64) -> tui.Color {
+priv fn trace_ink(skin: Skin, x: u64, width: u64) -> ui.tokens.PackedColor {
     if skin.look != .Blood { return skin.ink }
     // In steps, so that a line doesn't need a color for each character.
     let part = (x * 12 / width) * 255 / 11
-    tui.Color.hex(0x7d1a22).tint(skin.accent, part.to_u8())
+    ui.tokens.PackedColor.hex(0x7d1a22).tint(skin.accent, part.to_u8())
 }
 
-priv fn alarm(skin: Skin, level: u64, from: u64) -> tui.Color { if skin.look == .Blood { skin.accent } else if level >= from { skin.danger } else { skin.ink } }
+priv fn alarm(skin: Skin, level: u64, from: u64) -> ui.tokens.PackedColor { if skin.look == .Blood { skin.accent } else if level >= from { skin.danger } else { skin.ink } }
 
 priv const FIGURES: u16 = 24
 /// How high the CPU graph stays when it makes room for the GPU: enough for the biggest figures.
@@ -229,11 +229,11 @@ priv fn draw_drips(mut v: tui.View<Msg>, skin: Skin, cores: Vec<u64>, width: u64
                 for core in i * per..std.num.min((i + 1) * per, cores.len()) { peak = std.num.max(peak, cores[core]) }
                 let eighths = std.num.max(std.num.min(peak, 1000) * height * 8 / 1000, 1)
                 let filled = std.num.min(eighths.saturating_sub(y * 8), 8)
-                let red = tui.Color.tint(skin.danger, skin.accent, (y * 255 / height).to_u8())
+                let red = ui.tokens.PackedColor.tint(skin.danger, skin.accent, (y * 255 / height).to_u8())
                 // Blocks grow from the bottom up, so the empty part of the character is what is drawn.
-                b.add(mut v, if filled == 0 || filled == 8 { ' ' } else { 0x2588 - filled.to_u32() }, skin.ground, if filled == 0 { tui.Color {} } else { red })
+                b.add(mut v, if filled == 0 || filled == 8 { ' ' } else { 0x2588 - filled.to_u32() }, skin.ground, if filled == 0 { ui.tokens.PackedColor.default() } else { red })
                 let label = if y == 0 && per == 1 && step >= 9 { " C$i ${fmt_percent(peak)}" } else { "" }
-                for x in 1..step { b.add(mut v, if x <= label.len() { label.byte(x - 1).to_u32() } else { ' ' }, skin.soft, tui.Color {}) }
+                for x in 1..step { b.add(mut v, if x <= label.len() { label.byte(x - 1).to_u32() } else { ' ' }, skin.soft, ui.tokens.PackedColor.default()) }
             }
             b.finish(mut v)
         }
@@ -258,7 +258,7 @@ priv fn draw_disk_line(s: State, mut v: tui.View<Msg>, skin: Skin, cols: u64) {
             if width > left { v.text("${s.sampler.disks.len() - i} more", .{ foreground: skin.soft }); break }
             left -= width
             v.text_untrusted(s.sampler.disks[i].mount, .{ foreground: skin.ink })
-            v.text(fmt_percent(load), .{ bold: true, background: if skin.look == .Blood && load >= DISK_FULL { skin.danger } else { tui.Color {} }, foreground: if skin.look == .Blood { skin.ink } else { alarm(skin, load, DISK_FULL) } })
+            v.text(fmt_percent(load), .{ bold: true, background: if skin.look == .Blood && load >= DISK_FULL { skin.danger } else { ui.tokens.PackedColor.default() }, foreground: if skin.look == .Blood { skin.ink } else { alarm(skin, load, DISK_FULL) } })
             v.text(size, .{ foreground: skin.soft })
         }
     }

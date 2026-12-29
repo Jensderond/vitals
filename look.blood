@@ -14,33 +14,33 @@ pub fn Look.on_background(light: bool) -> Look { if light { .Chart } else { .Blo
 @derive(Copy)
 pub struct Skin {
     pub look: Look
-    pub ground: tui.Color
-    pub panel: tui.Color
-    pub ink: tui.Color
-    pub soft: tui.Color
+    pub ground: ui.tokens.PackedColor
+    pub panel: ui.tokens.PackedColor
+    pub ink: ui.tokens.PackedColor
+    pub soft: ui.tokens.PackedColor
     /// The empty part of a bar, and the squares of the paper.
-    pub track: tui.Color
-    pub accent: tui.Color
-    pub danger: tui.Color
-    pub selected: tui.Color
-    pub selected_ink: tui.Color
-    pub selected_soft: tui.Color
-    pub selected_danger: tui.Color
+    pub track: ui.tokens.PackedColor
+    pub accent: ui.tokens.PackedColor
+    pub danger: ui.tokens.PackedColor
+    pub selected: ui.tokens.PackedColor
+    pub selected_ink: ui.tokens.PackedColor
+    pub selected_soft: ui.tokens.PackedColor
+    pub selected_danger: ui.tokens.PackedColor
     /// The second line on the paper, for what goes out.
-    pub second: tui.Color
+    pub second: ui.tokens.PackedColor
 }
 
 pub fn Look.skin(look: Look) -> Skin {
     match look {
         .Blood => Skin {
-            look, ground: tui.Color.hex(0x0f0506), panel: tui.Color.hex(0x1d090c), ink: tui.Color.hex(0xf0d9d4), soft: tui.Color.hex(0xad7f7c),
-            track: tui.Color.hex(0x47171b), accent: tui.Color.hex(0xff3b47), danger: tui.Color.hex(0xc30f23), selected: tui.Color.hex(0x4d0e17),
-            selected_ink: tui.Color.hex(0xffffff), selected_soft: tui.Color.hex(0xd6a5a2), selected_danger: tui.Color.hex(0xe0162c), second: tui.Color.hex(0xd9b3a8),
+            look, ground: ui.tokens.PackedColor.hex(0x0f0506), panel: ui.tokens.PackedColor.hex(0x1d090c), ink: ui.tokens.PackedColor.hex(0xf0d9d4), soft: ui.tokens.PackedColor.hex(0xad7f7c),
+            track: ui.tokens.PackedColor.hex(0x47171b), accent: ui.tokens.PackedColor.hex(0xff3b47), danger: ui.tokens.PackedColor.hex(0xc30f23), selected: ui.tokens.PackedColor.hex(0x4d0e17),
+            selected_ink: ui.tokens.PackedColor.hex(0xffffff), selected_soft: ui.tokens.PackedColor.hex(0xd6a5a2), selected_danger: ui.tokens.PackedColor.hex(0xe0162c), second: ui.tokens.PackedColor.hex(0xd9b3a8),
         },
         .Chart => Skin {
-            look, ground: tui.Color.hex(0xfcf8f8), panel: tui.Color.hex(0xfcf8f8), ink: tui.Color.hex(0x1b1b1f), soft: tui.Color.hex(0x6b6670),
-            track: tui.Color.hex(0xecc9cb), accent: tui.Color.hex(0x1b1b1f), danger: tui.Color.hex(0xc8102e), selected: tui.Color.hex(0x1b1b1f),
-            selected_ink: tui.Color.hex(0xfcf8f8), selected_soft: tui.Color.hex(0xb9b4bd), selected_danger: tui.Color.hex(0xff8a94), second: tui.Color.hex(0x2f63b5),
+            look, ground: ui.tokens.PackedColor.hex(0xfcf8f8), panel: ui.tokens.PackedColor.hex(0xfcf8f8), ink: ui.tokens.PackedColor.hex(0x1b1b1f), soft: ui.tokens.PackedColor.hex(0x6b6670),
+            track: ui.tokens.PackedColor.hex(0xecc9cb), accent: ui.tokens.PackedColor.hex(0x1b1b1f), danger: ui.tokens.PackedColor.hex(0xc8102e), selected: ui.tokens.PackedColor.hex(0x1b1b1f),
+            selected_ink: ui.tokens.PackedColor.hex(0xfcf8f8), selected_soft: ui.tokens.PackedColor.hex(0xb9b4bd), selected_danger: ui.tokens.PackedColor.hex(0xff8a94), second: ui.tokens.PackedColor.hex(0x2f63b5),
         },
     }
 }
@@ -48,12 +48,12 @@ pub fn Look.skin(look: Look) -> Skin {
 /// Characters that each have a color and a background. Neighbours that look the same become one piece.
 pub struct Brush {
     text: str = ""
-    ink: tui.Color = tui.Color {}
-    ground: tui.Color = tui.Color {}
+    ink: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
+    ground: ui.tokens.PackedColor = ui.tokens.PackedColor.default()
     bold: bool = false
 }
 
-pub fn Brush.add(mut b: Brush, mut v: tui.View<Msg>, char: u32, ink: tui.Color, ground: tui.Color, bold: bool = false) {
+pub fn Brush.add(mut b: Brush, mut v: tui.View<Msg>, char: u32, ink: ui.tokens.PackedColor, ground: ui.tokens.PackedColor, bold: bool = false) {
     if (ink != b.ink && char != ' ') || ground != b.ground || bold != b.bold {
         b.finish(mut v)
         b.ink = ink
@@ -71,21 +71,21 @@ pub fn Brush.finish(mut b: Brush, mut v: tui.View<Msg>) {
 priv fn strip(width: u64) -> tui.TextOptions { tui.TextOptions { width: .Fixed(width.to_u16()), height: .Fixed(1) } }
 
 /// A level in permille as a bar, as a line.
-pub fn skin_bar(mut v: tui.View<Msg>, skin: Skin, level: u64, width: u64, ink: tui.Color) {
+pub fn skin_bar(mut v: tui.View<Msg>, skin: Skin, level: u64, width: u64, ink: ui.tokens.PackedColor) {
     let eighths = std.num.min(level, 1000) * width * 8 / 1000
     v.rich(strip(width)) { mut v =>
         let b = Brush {}
         for x in 0..width {
             let filled = std.num.min(eighths.saturating_sub(x * 8), 8)
             // Thick over thin, as if drawn with a pen.
-            if filled >= 4 { b.add(mut v, 0x2501, ink, tui.Color {}) } else { b.add(mut v, 0x2500, skin.track, tui.Color {}) }
+            if filled >= 4 { b.add(mut v, 0x2501, ink, ui.tokens.PackedColor.default()) } else { b.add(mut v, 0x2500, skin.track, ui.tokens.PackedColor.default()) }
         }
         b.finish(mut v)
     }
 }
 
 /// `CPU ━━━━━────  45%`
-pub fn skin_meter(mut v: tui.View<Msg>, skin: Skin, cols: u16, label: str, level: u64, value: str, ink: tui.Color) {
+pub fn skin_meter(mut v: tui.View<Msg>, skin: Skin, cols: u16, label: str, level: u64, value: str, ink: ui.tokens.PackedColor) {
     let width = cols.to_u64().saturating_sub(value.len() + 5)
     v.row(ONE_LINE) { mut v =>
         v.text(label, .{ bold: true, width: .Fixed(3), foreground: skin.ink })
@@ -121,7 +121,7 @@ pub fn big_figures(text: str, double: bool) -> Vec<str> {
     lines
 }
 
-pub fn draw_figures(mut v: tui.View<Msg>, text: str, double: bool, ink: tui.Color) {
+pub fn draw_figures(mut v: tui.View<Msg>, text: str, double: bool, ink: ui.tokens.PackedColor) {
     for line in big_figures(text, double) { v.text(line, .{ foreground: ink, height: .Fixed(1) }) }
 }
 
@@ -275,7 +275,7 @@ priv fn skin_list(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
             let soft = if selected { skin.selected_soft } else { skin.soft }
             let cpu = s.rows[i].cpu
             let mem = permille(s.rows[i].mem_kb, s.sampler.memory.total_kb)
-            v.row(tui.Box { background: if selected { skin.selected } else { tui.Color {} }, ..line }) { mut v =>
+            v.row(tui.Box { background: if selected { skin.selected } else { ui.tokens.PackedColor.default() }, ..line }) { mut v =>
                 v.row(tui.Box { clip: true, width: name_width, ..ONE_LINE }) { mut v =>
                     v.text_untrusted(s.rows[i].name, .{ bold: selected, foreground: ink, width: if s.grouped { .Hug } else { .Fill } })
                     if s.grouped && s.rows[i].count > 1 { v.text("x${s.rows[i].count}", .{ foreground: soft }) }
@@ -283,7 +283,7 @@ priv fn skin_list(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
                 }
                 if show_command { v.text_untrusted(s.rows[i].command, .{ width: .Fill, foreground: soft }) }
                 if show_threads { v.text("${s.rows[i].threads} ", .{ width: .Fixed(THREADS_WIDTH), align: .End, foreground: soft }) }
-                if show_bars { skin_bar(mut v, Skin { track: if selected && skin.look == .Chart { tui.Color.hex(0x55525a) } else { skin.track }, ..skin }, cpu, BAR_COLUMN, if skin.look == .Blood { skin.accent } else if cpu >= APP_BUSY { if selected { skin.selected_danger } else { skin.danger } } else { ink }) }
+                if show_bars { skin_bar(mut v, Skin { track: if selected && skin.look == .Chart { ui.tokens.PackedColor.hex(0x55525a) } else { skin.track }, ..skin }, cpu, BAR_COLUMN, if skin.look == .Blood { skin.accent } else if cpu >= APP_BUSY { if selected { skin.selected_danger } else { skin.danger } } else { ink }) }
                 if show_cpu { skin_figure(mut v, skin, if s.sampler.ready { fmt_percent(cpu) } else { "..." }, std.num.min(cpu, 1000), cpu >= APP_BUSY, selected, cpu < 5) }
                 skin_figure(mut v, skin, fmt_kb(s.rows[i].mem_kb), std.num.min(mem * 7, 1000), mem >= APP_BIG, selected, mem < 3)
                 if show_age { v.text(fmt_age(s.rows[i].age), .{ width: .Fixed(AGE_WIDTH), align: .End, foreground: if by_age { ink } else { soft } }) }
@@ -451,7 +451,7 @@ priv fn skin_processes(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Are
         let command = short_command(s.sampler.procs[i].command, s.sampler.procs[i].comm)
         let cpu = s.sampler.procs[i].cpu
         let mem = permille(s.sampler.procs[i].mem_kb, s.sampler.memory.total_kb)
-        let line = tui.Box { background: if selected { skin.selected } else { tui.Color {} }, ..ONE_LINE }
+        let line = tui.Box { background: if selected { skin.selected } else { ui.tokens.PackedColor.default() }, ..ONE_LINE }
         let msg = Msg.OpenProcess { pid: s.sampler.procs[i].pid }
         v.row(line) { mut v =>
             skin_figure(mut v, skin, if s.sampler.ready { fmt_percent(cpu) } else { "..." }, std.num.min(cpu, 1000), cpu >= APP_BUSY, selected, cpu < 5)

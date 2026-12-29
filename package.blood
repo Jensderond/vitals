@@ -3,9 +3,12 @@ Package {
     name: "vitals"
     version: "0.6.0"
     entry: "vitals.main"
-    toolchain: "0.0.22"
+    toolchain: "0.0.26"
     // The macOS calls in macos.blood, and `kill` in stop.blood.
     ffi: Ffi { symbols: ["mach_host_self", "task_self_trap", "host_processor_info", "vm_read_overwrite", "vm_deallocate", "proc_pid_rusage", "proc_pidpath", "kill"] }
-    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
-    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
 }

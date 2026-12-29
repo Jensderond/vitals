@@ -111,10 +111,8 @@ test "CPU usage counts only the time between two readings of the same process" {
     assert cpu_since(earlier(0, "S", 900_000, 4000), reading(0, 0, 5000), 1) == 0
 }
 
-priv fn is_mac() -> bool { std.os.target() is .MacOs }
-
+@target(os: "macos")
 test "the kernel and ps tell the same about vitals and about the system" {
-    if !is_mac() { return }
     provide { std.sys.Host, MacSys } {
         let own = std.sys.Process.pid().to_u64()
         let list = ProcList {}
@@ -144,8 +142,8 @@ priv fn state_of(s: State, pid: u64) -> str {
     "gone"
 }
 
+@target(os: "macos")
 test "the state of a process is asked for once its details are open" {
-    if !is_mac() { return }
     provide { std.Unsafe } { provide { std.sys.Host, MacSys, LedgerSys, Ledger.Kernel } {
         let s = State { sampler: Sampler.open(), grouped: false }
         s.refresh()
@@ -160,8 +158,8 @@ test "the state of a process is asked for once its details are open" {
     } }
 }
 
+@target(os: "macos")
 test "only a process with a start time can be stopped" {
-    if !is_mac() { return }
     provide { std.sys.Host, MacSys, Signals } {
         for p in read_procs(mut ProcList {}) {
             let start = macos_start(p.pid)
@@ -171,8 +169,8 @@ test "only a process with a start time can be stopped" {
     }
 }
 
+@target(os: "macos")
 test "a process that ps left out makes it list all of them" {
-    if !is_mac() { return }
     provide { std.sys.Host, MacSys } {
         // Too little room for every process, so this also covers asking again with more.
         let few: u64 = 100
@@ -188,8 +186,8 @@ test "a process that ps left out makes it list all of them" {
     }
 }
 
+@target(os: "macos")
 test "without the process table everything comes from ps" {
-    if !is_mac() { return }
     provide { std.sys.Host, MacSys } {
         let own = std.sys.Process.pid().to_u64()
         let procs = read_procs_from_ps(mut ProcList {})

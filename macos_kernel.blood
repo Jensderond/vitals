@@ -1,5 +1,5 @@
 /// What the macOS kernel and the graphics driver tell about the machine as a whole: memory, load,
-/// network, disks and GPU. The processes are in `macos.blood`.
+/// network, disks and GPU. The processes are in `macos_procs.blood`.
 ///
 /// Programs such as `vm_stat` and `netstat` print the same figures. Starting one takes hundreds of times
 /// as long as asking the kernel, which counts when the graphs move twice a second.

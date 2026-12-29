@@ -1,7 +1,7 @@
 /// `vitals`: a system monitor that fits on a phone-sized terminal.
 Package {
     name: "vitals"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "vitals.main"
     toolchain: "0.0.26"
     // The macOS calls in macos.blood, macos_kernel.blood, macos_procs.blood and ledger.blood, and `kill` in stop.blood.

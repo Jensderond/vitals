@@ -7,6 +7,7 @@ pub struct Proc {
     pub comm: str
     pub name: str
     pub command: str
+    /// A letter, as in `ps`. Empty when nobody asked yet, which is only on macOS.
     pub state: str
     pub threads: u64
     pub ticks: u64

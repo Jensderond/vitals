@@ -139,6 +139,27 @@ test "the kernel and ps tell the same about vitals and about the system" {
     }
 }
 
+priv fn state_of(s: State, pid: u64) -> str {
+    for p in s.sampler.procs { if p.pid == pid { return p.state.clone() } }
+    "gone"
+}
+
+test "the state of a process is asked for once its details are open" {
+    if !is_mac() { return }
+    provide { std.Unsafe } { provide { std.sys.Host, MacSys, LedgerSys, Ledger.Kernel } {
+        let s = State { sampler: Sampler.open(), grouped: false }
+        s.refresh()
+        let own = std.sys.Process.pid().to_u64()
+        s.read_states()
+        assert state_of(s, own) == ""
+        s.detail = .Some("$own")
+        s.read_states()
+        // This thread is running, or it could not ask.
+        assert state_of(s, own) == "R"
+        assert [p.pid for p in s.sampler.procs if p.state.is_empty()].len() > 1
+    } }
+}
+
 test "only a process with a start time can be stopped" {
     if !is_mac() { return }
     provide { std.sys.Host, MacSys, Signals } {

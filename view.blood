@@ -111,6 +111,16 @@ pub fn State.members(s: State) -> Vec<u64> {
     members
 }
 
+/// Asks for the state of the processes in the open details, unless a sample told it already.
+pub fn State.read_states(mut s: State) needs { MacSys } {
+    if s.detail is .None { return }
+    let shown = s.members()
+    if s.open_process() is .Some(i) { shown.push(i) }
+    for i in shown {
+        if s.sampler.procs[i].state.is_empty() { s.sampler.procs[i].state = read_state(s.sampler.procs[i].pid) }
+    }
+}
+
 /// What these processes use together. As in `build_rows`, memory that they share counts once.
 pub fn State.memory_of(s: State, members: Vec<u64>) -> u64 {
     let mem_kb: u64 = 0

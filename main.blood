@@ -122,6 +122,7 @@ pub fn main() -> u8 {
                 // The dashboard needs more figures, and gets them as soon as it opens.
                 if on_dashboard && (sampled || !was_on_dashboard) { s.sampler.sample_devices(std.sys.Clock.now()) }
                 if with_gpu && (sampled || !was_with_gpu) { s.sampler.sample_gpu(std.sys.Clock.now(), !was_with_gpu) }
+                s.read_states()
                 was_on_dashboard = on_dashboard
                 was_with_gpu = with_gpu
                 draw(mut s, mut v)

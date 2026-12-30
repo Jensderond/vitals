@@ -143,7 +143,7 @@ simulators of Xcode.
 
 ## Building from source
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.26 and a C compiler:
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and a C compiler:
 the Xcode Command Line Tools on macOS, or Clang 16 or newer on Linux.
 
 ```bash

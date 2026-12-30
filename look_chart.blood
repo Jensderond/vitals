@@ -108,7 +108,7 @@ priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
     let mem_load = permille(m.used_kb(), m.total_kb)
     let peak = std.num.max(peak_of(s.sampler.down_history, width * 2, QUIET_TRAFFIC), peak_of(s.sampler.up_history, width * 2, QUIET_TRAFFIC))
     if first_gpu is .Some(gpu) { draw_gpu_first(s, mut v, skin, gpu, width, cpu_rows) } else { v.row(lead(cpu_rows)) { mut v =>
-        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "CPU", [Trace { history: s.sampler.cpu_history.clone(), max: 1000, ink: skin.ink }], width, cpu_rows, 0) }
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "CPU", [Trace { history: s.glided(s.sampler.cpu_history), max: 1000, ink: skin.ink }], width, cpu_rows, 0) }
         v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
             let double = cpu_rows >= 7
             draw_figures(mut v, s.cpu_text(), double, alarm(skin, s.sampler.cpu, MACHINE_BUSY))
@@ -133,7 +133,7 @@ priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
     if s.can_put_gpu_first { v.on_click(.ToggleGpu) }
     if s.sampler.gpu is .Some(gpu) { if gpu_rows > 0 { draw_gpu(s, mut v, skin, gpu, width, gpu_rows, cpu_rows) } }
     v.row(lead(mem_rows)) { mut v =>
-        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "MEM", [Trace { history: s.sampler.mem_history.clone(), max: 1000, ink: skin.ink }], width, mem_rows, cpu_rows + gpu_rows) }
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "MEM", [Trace { history: s.glided(s.sampler.mem_history), max: 1000, ink: skin.ink }], width, mem_rows, cpu_rows + gpu_rows) }
         v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
             let ink = alarm(skin, mem_load, MACHINE_BUSY)
             let swap = if m.swap_used_kb() > 0 { "swap ${fmt_kb(m.swap_used_kb())}" } else { "" }
@@ -153,7 +153,7 @@ priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
         }
     }
     v.row(lead(net_rows)) { mut v =>
-        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "NET", [Trace { history: s.sampler.down_history.clone(), max: peak, ink: skin.ink }, Trace { history: s.sampler.up_history.clone(), max: peak, ink: skin.second }], width, net_rows, cpu_rows + gpu_rows + mem_rows) }
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "NET", [Trace { history: s.glided(s.sampler.down_history), max: peak, ink: skin.ink }, Trace { history: s.glided(s.sampler.up_history), max: peak, ink: skin.second }], width, net_rows, cpu_rows + gpu_rows + mem_rows) }
         v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
             v.text("↓ ${rate_text(s.sampler.down)}", .{ bold: true, foreground: skin.ink })
             v.text("↑ ${rate_text(s.sampler.up)}", .{ bold: true, foreground: skin.second })
@@ -172,7 +172,7 @@ priv fn draw_chart(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) {
 /// The GPU over time, `top` lines down the paper.
 priv fn draw_gpu(s: State, mut v: tui.View<Msg>, skin: Skin, gpu: Gpu, width: u64, height: u64, top: u64) {
     v.row(lead(height)) { mut v =>
-        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "GPU", [Trace { history: s.sampler.gpu_history.clone(), max: 1000, ink: skin.ink }], width, height, top) }
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "GPU", [Trace { history: s.glided(s.sampler.gpu_history), max: 1000, ink: skin.ink }], width, height, top) }
         v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
             let ink = alarm(skin, gpu.load, MACHINE_BUSY)
             if height >= 4 {
@@ -191,7 +191,7 @@ priv fn draw_gpu(s: State, mut v: tui.View<Msg>, skin: Skin, gpu: Gpu, width: u6
 /// The GPU in the place of the CPU, which becomes a figure next to it.
 priv fn draw_gpu_first(s: State, mut v: tui.View<Msg>, skin: Skin, gpu: Gpu, width: u64, height: u64) {
     v.row(lead(height)) { mut v =>
-        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "GPU", [Trace { history: s.sampler.gpu_history.clone(), max: 1000, ink: skin.ink }], width, height, 0) }
+        v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, "GPU", [Trace { history: s.glided(s.sampler.gpu_history), max: 1000, ink: skin.ink }], width, height, 0) }
         v.col(tui.Box { width: .Fixed(FIGURES), height: .Fill, clip: true }) { mut v =>
             let double = height >= 7
             draw_figures(mut v, fmt_percent(gpu.load), double, alarm(skin, gpu.load, MACHINE_BUSY))
@@ -275,7 +275,7 @@ priv fn draw_chart_top(s: State, mut v: tui.View<Msg>, skin: Skin, area: Area) -
         let figures: u64 = 16
         let width = area.cols.to_u64() - figures - 1
         v.row(tui.Box { width: .Fill, height: .Fixed(4), gap: 1 }) { mut v =>
-            v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, if gpu is .Some(_) { "GPU" } else { "CPU" }, [Trace { history: if gpu is .Some(_) { s.sampler.gpu_history.clone() } else { s.sampler.cpu_history.clone() }, max: 1000, ink: skin.ink }], width, 4, 1) }
+            v.col(tui.Box { width: .Fixed(width.to_u16()), height: .Fill }) { mut v => draw_paper(mut v, skin, if gpu is .Some(_) { "GPU" } else { "CPU" }, [Trace { history: if gpu is .Some(_) { s.glided(s.sampler.gpu_history) } else { s.glided(s.sampler.cpu_history) }, max: 1000, ink: skin.ink }], width, 4, 1) }
             v.col(tui.Box { width: .Fixed(figures.to_u16()), height: .Fill }) { mut v =>
                 if gpu is .Some(gpu) {
                     draw_figures(mut v, fmt_percent(gpu.load), false, alarm(skin, gpu.load, MACHINE_BUSY))

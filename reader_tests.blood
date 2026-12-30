@@ -1,0 +1,58 @@
+/// Tests for reading in the background.
+namespace vitals
+
+priv const PERIOD: u64 = 2_000_000_000
+
+test "the screen asks one question at a time" {
+    let r = Reader { next_list: 1_000_000_000 }
+    assert r.next_ask(0, PERIOD, false) is .None
+    let .Some(ask) = r.next_ask(1_000_000_000, PERIOD, true) else { assert false; return }
+    assert ask.list && ask.devices
+    // A slow answer holds up the next question, and nothing else.
+    assert r.next_ask(9_000_000_000, PERIOD, true) is .None
+    assert r.on_answer()
+    assert r.next_ask(9_000_000_000, PERIOD, true) is .Some(_)
+}
+
+test "the dashboard gets its devices without a new list" {
+    let r = Reader { next_list: PERIOD, needs_devices: true }
+    let .Some(ask) = r.next_ask(0, PERIOD, true) else { assert false; return }
+    assert !ask.list && ask.devices
+    assert r.on_answer()
+    assert r.next_ask(0, PERIOD, true) is .None
+}
+
+test "an answer from before the user stopped a process doesn't count" {
+    let r = Reader { next_list: 0 }
+    assert r.next_ask(0, PERIOD, false) is .Some(_)
+    r.look_again(500_000_000)
+    assert !r.on_answer()
+    // The question after that does.
+    assert r.next_ask(500_000_000, PERIOD, false) is .Some(_)
+    assert r.on_answer()
+}
+
+test "the reader answers from its own thread and stops when nobody asks anymore" {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, MacSys, LedgerSys, Ledger.Kernel } {
+        let first = std.sync.Channel.new<Sampler>(1)
+        defer std.sync.Channel.release(first)
+        let asks = std.sync.Channel.new<Ask>(1)
+        defer std.sync.Channel.release(asks)
+        let answers = std.sync.Channel.new<Answer>(1)
+        defer std.sync.Channel.release(answers)
+        let shown = Sampler.open()
+        let _ = first.try_send(shown.clone())
+        scope {
+            let reading = fork { read_in_background(first, asks, answers) }
+            assert asks.try_send(Ask { list: true, devices: true }) is .Ok(_)
+            if answers.recv_timeout(20_000_000_000) is .Ok(a) { shown.take(a) }
+            // Quitting while it reads: the answer has nowhere to go.
+            assert asks.try_send(Ask { list: true, devices: false }) is .Ok(_)
+            std.sync.Channel.close(asks)
+            std.sync.Channel.close(answers)
+            std.tasks.Task.join_ok(move reading)
+        }
+        assert shown.ready && shown.procs.len() > 0 && shown.disks.len() > 0
+        assert shown.traffic.received > 0 && shown.traffic.sent > 0
+    } }
+}

@@ -2,7 +2,7 @@
 /// network, disks and GPU. The processes are in `macos_procs.blood`.
 ///
 /// Programs such as `vm_stat` and `netstat` print the same figures. Starting one takes hundreds of times
-/// as long as asking the kernel, which counts when the graphs move twice a second.
+/// as long as asking the kernel, which counts when the graphs move 10 times a second.
 namespace vitals
 
 /// The number in `count` bytes from `at` on, lowest byte first, or 0 when `bytes` ends before that.

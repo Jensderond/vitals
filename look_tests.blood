@@ -154,6 +154,16 @@ test "a trace is one line without gaps" {
     assert trace([], 100, 2, 1) == [[0u32, 0]] && trace([1], 0, 0, 0).len() == 0
 }
 
+test "the newest point of a graph glides to its value" {
+    let s = sample_state()
+    s.glide = 0
+    assert s.glided([10, 100, 300]) == [10u64, 100, 100]
+    s.glide = 500
+    assert s.glided([10, 100, 300]) == [10u64, 100, 200] && s.glided([300, 100]) == [300u64, 200]
+    s.glide = 1000
+    assert s.glided([10, 100, 300]) == [10u64, 100, 300] && s.glided([5]) == [5u64] && s.glided([]).len() == 0
+}
+
 test "big figures are as wide as each other" {
     for double in [false, true] {
         for line in big_figures("1234567890%", double) {

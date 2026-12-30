@@ -1,0 +1,115 @@
+/// Reads the processes, disks and network on a thread of its own, because that can take a tenth of a
+/// second and the graphs have to move in the meantime.
+///
+/// The reader has a `Sampler` of its own, with everything that must stay from one reading to the next.
+/// The screen has another one, which `Sampler.take` fills in with each answer. Only a question and an
+/// answer go from one thread to the other, so they never wait for each other.
+namespace vitals
+
+/// What the screen wants to know.
+@derive(Copy)
+pub struct Ask {
+    /// The list and the figures that come with it, or else only the devices.
+    pub list: bool
+    /// The disks and the network, which only the dashboard shows.
+    pub devices: bool
+}
+
+/// What a `Sampler` found out, for another one to take over.
+pub struct Answer {
+    priv ask: Ask
+    priv ready: bool
+    priv cpu: u64
+    priv cores: Vec<u64>
+    priv memory: Memory
+    priv load: str
+    priv uptime: u64
+    priv host: str
+    priv procs: Vec<Proc>
+    priv down: Option<u64>
+    priv up: Option<u64>
+    priv traffic: Traffic
+    priv disks: Vec<Disk>
+}
+
+/// Answers questions until there will be no more. `first` has the sampler to go on with.
+pub fn read_in_background(first: std.sync.Channel<Sampler>, asks: std.sync.Channel<Ask>, answers: std.sync.Channel<Answer>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, MacSys, Ledger } {
+    let .Ok(sampler) = first.try_recv() else { return }
+    while true {
+        let .Ok(ask) = (try asks.recv()) else { return }
+        if ask.list { sampler.sample() }
+        if ask.devices { sampler.sample_devices(std.sys.Clock.now()) }
+        if answers.send(sampler.answer(ask)) is .Err(_) { return }
+    }
+}
+
+priv fn Sampler.answer(s: Sampler, ask: Ask) -> Answer {
+    Answer {
+        ask, ready: s.ready, cpu: s.cpu, cores: s.cores.clone(), memory: s.memory, load: s.load.clone(), uptime: s.uptime,
+        host: s.host.clone(), procs: if ask.list { s.procs.clone() } else { [] }, down: s.down, up: s.up,
+        traffic: s.traffic, disks: s.disks.clone(),
+    }
+}
+
+/// Takes over what another sampler found. The graphs stay as they are.
+pub fn Sampler.take(mut s: Sampler, move a: Answer) {
+    if a.ask.list {
+        s.ready = a.ready
+        s.cpu = a.cpu
+        s.cores = move a.cores
+        s.memory = a.memory
+        s.load = move a.load
+        s.uptime = a.uptime
+        s.host = move a.host
+        s.procs = move a.procs
+    }
+    if a.ask.devices {
+        s.down = a.down
+        s.up = a.up
+        s.traffic = a.traffic
+        s.disks = move a.disks
+    }
+}
+
+/// Keeps track of what the screen asked, so that there is one question at a time.
+pub struct Reader {
+    /// When the list has to be read again.
+    pub next_list: u64
+    /// Whether the dashboard just opened and has no figures for its devices yet.
+    pub needs_devices: bool = false
+    priv is_busy: bool = false
+    /// Whether the user stopped a process after the last question. That answer can't tell whether it worked.
+    priv is_outdated: bool = false
+}
+
+/// Asks for a new list soon, to show whether stopping a process worked.
+pub fn Reader.look_again(mut r: Reader, at: u64) {
+    r.next_list = at
+    r.is_outdated = r.is_busy
+}
+
+/// What to ask now, if anything. `period` is the time between two lists.
+pub fn Reader.next_ask(mut r: Reader, now: u64, period: u64, on_dashboard: bool) -> Option<Ask> {
+    let list = now + EARLY_NS >= r.next_list
+    if r.is_busy || !(list || (r.needs_devices && on_dashboard)) { return .None }
+    if list { r.next_list = now + period }
+    r.is_busy = true
+    r.needs_devices = false
+    .Some(Ask { list, devices: on_dashboard })
+}
+
+/// Notes that the answer came in. Returns whether it is from after the last attempt to stop a process.
+pub fn Reader.on_answer(mut r: Reader) -> bool {
+    let is_current = !r.is_outdated
+    r.is_busy = false
+    r.is_outdated = false
+    is_current
+}
+
+/// Shows an answer. `is_current` is what `Reader.on_answer` returned. Returns whether the list is new.
+pub fn State.on_answer(mut s: State, move a: Answer, is_current: bool) -> bool {
+    let has_list = a.ask.list
+    s.sampler.take(a)
+    if has_list { s.after_sample(is_current) }
+    has_list
+}

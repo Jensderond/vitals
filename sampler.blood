@@ -63,6 +63,13 @@ pub struct ProcReading {
     pub uid: u64 = 0
 }
 
+/// The network counters at one moment, in nanoseconds.
+@derive(Copy)
+priv struct TrafficAt {
+    at: u64
+    traffic: Traffic
+}
+
 pub struct Sampler {
     pub ready: bool = false
     pub cpu: u64 = 0
@@ -94,11 +101,11 @@ pub struct Sampler {
     priv traffic_at: u64 = 0
     priv disks_at: u64 = 0
     priv ticks: Vec<CpuTicks> = []
-    /// What the last graph sample saw. The graphs have a pace of their own, so they can't share
-    /// the readings behind the figures.
-    priv graph_ticks: Vec<CpuTicks> = []
-    priv graph_traffic: Traffic = Traffic {}
-    priv graph_traffic_at: u64 = 0
+    /// What the last few graph samples saw, the oldest first. The graphs have a pace of their own, so
+    /// they can't share the readings behind the figures.
+    priv recent_ticks: Vec<CpuTicks> = []
+    priv recent_traffic: Vec<TrafficAt> = []
+    priv recent_gpu: Vec<u64> = []
     priv mach: MachPorts = MachPorts {}
     priv list: ProcList = ProcList {}
     priv footprints: Footprints = Footprints {}
@@ -186,42 +193,56 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
 /// Adds one point to each graph. This happens more often than `sample`, so it reads only what is
 /// cheap and never looks at the processes. `now` is in nanoseconds.
 ///
-/// On macOS the graphs of the memory and the network repeat what `sample` and `sample_devices` found
-/// last. The GPU jumps up and down too fast for that, so it does get a new value each time. Only the
-/// dashboard has `with_devices`, and `with_gpu` is for every screen that shows the GPU.
+/// The time between two points is too short to say much, so each point covers the last `SPAN` of them.
+/// Only the dashboard has `with_devices`, and `with_gpu` is for every screen that shows the GPU.
 pub fn Sampler.sample_graphs(mut s: Sampler, now: u64, with_devices: bool, with_gpu: bool) needs { std.sys.Fs, MacSys } {
     let is_mac = std.os.target() is .MacOs
     let ticks = if is_mac { read_core_ticks(mut s.mach) } else { parse_cpu(read_or_empty("/proc/stat")) }
-    // All graphs start together, so that one column is the same moment in each.
-    if s.graph_ticks.len() > 0 && s.graph_ticks.len() == ticks.len() {
-        let memory = if is_mac { s.memory } else { parse_memory(read_or_empty("/proc/meminfo")) }
-        add_sample(mut s.cpu_history, usage(s.graph_ticks[0], ticks[0]))
-        add_sample(mut s.mem_history, permille(memory.used_kb(), memory.total_kb))
+    if ticks.len() > 0 {
+        // All graphs start together, so that one column is the same moment in each.
+        if s.recent_ticks.len() > 0 {
+            let memory = if is_mac { read_mac_memory(mut s.mach) } else { parse_memory(read_or_empty("/proc/meminfo")) }
+            add_sample(mut s.cpu_history, usage(s.recent_ticks[0], ticks[0]))
+            add_sample(mut s.mem_history, permille(memory.used_kb(), memory.total_kb))
+        }
+        s.recent_ticks.push(ticks[0])
+        keep_last(mut s.recent_ticks, SPAN)
     }
-    s.graph_ticks = ticks
-    if with_gpu && s.gpu is .Some(_) { add_sample(mut s.gpu_history, s.ask_gpu(now)) }
+    if with_gpu && s.gpu is .Some(_) {
+        if now.saturating_sub(s.gpu_at) >= STALE_NS { s.recent_gpu.clear() }
+        s.recent_gpu.push(s.ask_gpu(now))
+        keep_last(mut s.recent_gpu, SPAN)
+        add_sample(mut s.gpu_history, recent_mean(s.recent_gpu, SPAN))
+    }
     if !with_devices { return }
-    if is_mac {
-        if s.down is .Some(down) { add_sample(mut s.down_history, down) }
-        if s.up is .Some(up) { add_sample(mut s.up_history, up) }
-        return
+    let traffic = read_traffic()
+    // After a time away from the dashboard, the first point covers that time and the next ones don't.
+    if s.recent_traffic.len() > 0 {
+        if now.saturating_sub(s.recent_traffic[s.recent_traffic.len() - 1].at) >= STALE_NS { keep_last(mut s.recent_traffic, 1) }
+        let from = s.recent_traffic[0]
+        let elapsed_ms = now.saturating_sub(from.at) / 1_000_000
+        add_sample(mut s.down_history, rate(from.traffic.received, traffic.received, elapsed_ms))
+        add_sample(mut s.up_history, rate(from.traffic.sent, traffic.sent, elapsed_ms))
+        if now.saturating_sub(from.at) >= STALE_NS { s.recent_traffic.clear() }
     }
-    let traffic = parse_net_dev(read_or_empty("/proc/net/dev"))
-    if s.graph_traffic_at > 0 {
-        let elapsed_ms = now.saturating_sub(s.graph_traffic_at) / 1_000_000
-        add_sample(mut s.down_history, rate(s.graph_traffic.received, traffic.received, elapsed_ms))
-        add_sample(mut s.up_history, rate(s.graph_traffic.sent, traffic.sent, elapsed_ms))
-    }
-    s.graph_traffic = traffic
-    s.graph_traffic_at = now
+    s.recent_traffic.push(TrafficAt { at: now, traffic })
+    keep_last(mut s.recent_traffic, SPAN)
 }
 
+priv fn keep_last<T: std.Clone>(mut values: Vec<T>, count: u64) {
+    if values.len() > count { values = values.slice(values.len() - count, values.len()) }
+}
+
+/// How many graph samples each point of a graph covers: half a second.
+priv const SPAN: u64 = 5
+/// After this long without samples, the last ones say nothing about now.
+priv const STALE_NS: u64 = 1_000_000_000
 /// How many samples a graph can go back. It draws two in each column, so this fills a wide screen.
 priv const HISTORY: u64 = 600
 /// Disks fill up slowly, so there is no need to ask for them with every sample.
 priv const DISKS_NS: u64 = 30_000_000_000
 /// The graph samples between two readings of the figures.
-priv const GPU_SAMPLES: u64 = 4
+priv const GPU_SAMPLES: u64 = 20
 /// A rate over less time than this says little.
 priv const MIN_RATE_MS: u64 = 200
 

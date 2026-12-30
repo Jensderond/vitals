@@ -96,9 +96,8 @@ On macOS the dashboard also shows how busy the GPU is. It has a graph from 32
 rows on, and only a figure below that. On a smaller screen, press `u` or tap the
 CPU graph to see the GPU, and do it again to go back.
 
-The graphs move twice a second. The list and the figures change every 2 seconds,
-so that a row stays in place long enough to select it. On macOS, the memory and
-network graphs also get a new value every 2 seconds.
+The graphs move 10 times a second. The list and the figures change every 2
+seconds, so that a row stays in place long enough to select it.
 
 Press `d` for the compact view. This helps when your phone shows only the left
 part of a terminal that was sized for a bigger screen, such as a shared tmux

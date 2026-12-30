@@ -58,6 +58,8 @@ pub struct State {
     /// Whether the terminal still has to tell its background. Until then the screen stays empty, so that
     /// it doesn't start in the wrong look.
     pub is_waiting: bool = false
+    /// How far the newest point of each graph is on its way from the one before it, in permille.
+    pub glide: u64 = 1000
     /// Whether the last frame had room for the dashboard.
     priv has_room: bool = false
     /// Whether the last frame had a GPU to show, but no room for a graph of its own.
@@ -66,6 +68,16 @@ pub struct State {
 
 /// The GPU, if the user asked for it.
 pub fn State.chosen_gpu(s: State) -> Option<Gpu> { if s.gpu_first { s.sampler.gpu } else { .None } }
+
+/// What a graph shows of `history` right now, with its newest point still on its way.
+pub fn State.glided(s: State, history: Vec<u64>) -> Vec<u64> {
+    let out = history.clone()
+    if out.len() < 2 { return out }
+    let before = out[out.len() - 2]
+    let last = out[out.len() - 1]
+    out[out.len() - 1] = if last >= before { before + (last - before) * s.glide / 1000 } else { before - (before - last) * s.glide / 1000 }
+    out
+}
 
 /// Rebuilds the list after a new sample or a change of order or grouping.
 pub fn State.refresh(mut s: State) {
@@ -170,9 +182,10 @@ pub fn State.stop_status(s: State, i: u64) -> str {
     }
 }
 
-/// Rebuilds the list after a new sample.
-pub fn State.after_sample(mut s: State) {
-    if s.stop is .Sent { samples } { s.stop = .Sent { samples: samples + 1 } }
+/// Rebuilds the list after a new sample. One that was under way when a process had to stop doesn't tell
+/// whether it did, and is not `is_current`.
+pub fn State.after_sample(mut s: State, is_current: bool = true) {
+    if is_current && s.stop is .Sent { samples } { s.stop = .Sent { samples: samples + 1 } }
     s.refresh()
 }
 

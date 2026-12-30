@@ -58,6 +58,8 @@ pub struct State {
     /// Whether the terminal still has to tell its background. Until then the screen stays empty, so that
     /// it doesn't start in the wrong look.
     pub is_waiting: bool = false
+    /// Whether the lines of the graphs are drawn in pixels, by `pixels.blood`.
+    pub pixels: bool = false
     /// How far the newest point of each graph is on its way from the one before it, in permille.
     pub glide: u64 = 1000
     /// Whether the last frame had room for the dashboard.

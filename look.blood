@@ -125,13 +125,6 @@ pub fn draw_figures(mut v: tui.View<Msg>, text: str, double: bool, ink: ui.token
     for line in big_figures(text, double) { v.text(line, .{ foreground: ink, height: .Fixed(1) }) }
 }
 
-/// The highest value that a graph of `count` samples shows.
-priv fn peak_of(history: Vec<u64>, count: u64, least: u64) -> u64 {
-    let peak = least
-    for at in history.len().saturating_sub(count)..history.len() { peak = std.num.max(peak, history[at]) }
-    peak
-}
-
 priv fn rate_text(rate: Option<u64>) -> str { if rate is .Some(bytes) { fmt_rate(bytes) } else { "..." } }
 
 /// From here on, `Chart` and `Blood` make a figure stand out: most of one core, a tenth of all memory, most of the
@@ -158,8 +151,6 @@ priv const DASHBOARD_COLS: u16 = 100
 priv const DASHBOARD_ROWS: u16 = 24
 /// From this many rows on, the dashboard has spacing and a graph for the GPU.
 priv const SPACED_ROWS: u16 = 32
-/// The network graph shows at least this many bytes per second, so that a quiet network looks quiet.
-priv const QUIET_TRAFFIC: u64 = 10_240
 
 pub fn fits_dashboard(cols: u16, rows: u16) -> bool { cols >= DASHBOARD_COLS && rows >= DASHBOARD_ROWS }
 

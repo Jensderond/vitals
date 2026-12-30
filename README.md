@@ -96,8 +96,13 @@ On macOS the dashboard also shows how busy the GPU is. It has a graph from 32
 rows on, and only a figure below that. On a smaller screen, press `u` or tap the
 CPU graph to see the GPU, and do it again to go back.
 
-The graphs move 10 times a second. The list and the figures change every 2
-seconds, so that a row stays in place long enough to select it.
+The list and the figures change every 2 seconds, so that a row stays in place
+long enough to select it. The graphs get a new value 10 times a second.
+
+In a terminal that can show images, such as Rex, Ghostty, or Kitty, the graphs
+are drawn in pixels. They move up to 60 times a second and show about the last
+30 seconds. Other terminals get the same graphs as text, and so does tmux. Set
+the environment variable `VITALS_NO_PIXELS=1` to always get text.
 
 Press `d` for the compact view. This helps when your phone shows only the left
 part of a terminal that was sized for a bigger screen, such as a shared tmux
@@ -135,6 +140,10 @@ they are up to 10 seconds old.
 
 The GPU figure is for the whole GPU, over the last 2 seconds. macOS doesn't tell
 how busy each GPU core is, or which app uses it.
+
+The network graph has a fixed scale that counts in multiples: from 1K/s at the
+bottom to 1M/s in the middle and 1G/s at the top. So a peak that is twice as high
+looks only a little higher, and a new peak doesn't change what came before it.
 
 Network figures leave out containers and VPNs, because their traffic also goes
 through a real network card. Disks leave out network drives and the

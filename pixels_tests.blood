@@ -1,0 +1,96 @@
+/// Tests for the graphs in pixels.
+namespace vitals
+
+priv const LINE_INK: ui.tokens.PackedColor = ui.tokens.PackedColor.rgb(10, 20, 30)
+
+/// How opaque each pixel in a column is, from the top down.
+priv fn opacity(pixels: [u8], width: u64, x: u64) -> Vec<u64> { [pixels[(y * width + x) * 4 + 3].to_u64() for y in 0..pixels.len() / width / 4] }
+
+/// A character of 8 by 16 pixels has dots of 2 by 2, with 2 pixels between them.
+priv const SMALL: Cell = Cell { width: 8, height: 16 }
+
+test "a line in pixels has the dots of a line in text" {
+    let line = Trace { history: [0, 0, 100], max: 100, ink: LINE_INK }
+    let pixels = columns([line.clone()], 7, 9, 9, SMALL, 1, false)
+    assert pixels.len() == 8 * 16 * 4
+    // One dot at the bottom, and then the rest of the way up.
+    let flat = opacity(pixels, 8, 1)
+    assert flat[12] == 0 && flat[13] == 255 && flat[14] == 255 && flat[15] == 0 && flat[9] == 0
+    let up = opacity(pixels, 8, 5)
+    assert up[1] == 255 && up[3] == 0 && up[5] == 255 && up[9] == 255 && up[13] == 0
+    // Dots don't touch each other.
+    assert opacity(pixels, 8, 0)[13] == 0 && opacity(pixels, 8, 3)[13] == 0
+    assert pixels[(13 * 8 + 1) * 4] == 10 && pixels[(13 * 8 + 1) * 4 + 2] == 30
+    // Before the first sample there is nothing.
+    for part in columns([line], 2, 6, 9, SMALL, 1, false) { assert part == 0 }
+}
+
+test "it is wet below the first line" {
+    let high = Trace { history: [100, 100], max: 100, ink: LINE_INK }
+    let low = Trace { history: [0, 0], max: 100, ink: LINE_INK }
+    let below = opacity(columns([high.clone(), low], 8, 9, 9, SMALL, 1, true), 4, 1)
+    assert below[1] == 255 && below[8] > 0 && below[8] < 40
+    // The other line stays as clear as it was.
+    assert below[13] == 255
+    assert opacity(columns([high], 8, 9, 9, SMALL, 1, false), 4, 1)[8] == 0
+}
+
+test "the graphs move evenly, also when a sample is late" {
+    let start: u64 = 50_000_000_000
+    let pace = Pace.start(start)
+    assert pace.next() == start + GRAPH_NS
+    pace.count(start + GRAPH_NS + 5_000_000)
+    pace.count(start + 2 * GRAPH_NS + 90_000_000)
+    assert pace.next() == start + 3 * GRAPH_NS
+    let before = pace.edge(start + 2 * GRAPH_NS + 90_000_000, 6)
+    assert pace.edge(start + 2 * GRAPH_NS + 107_000_000, 6) == before + 1
+    assert pace.glide(start + 2 * GRAPH_NS + 50_000_000) == 500
+    // Never past the newest sample, or further back than the image goes.
+    assert pace.edge(start + 100 * GRAPH_NS, 6) == pace.last * 6
+    // After sleeping, it goes on from there.
+    pace.count(start + 9000 * GRAPH_NS)
+    assert pace.next() == start + 9001 * GRAPH_NS
+}
+
+test "the terminal gets a picture once and only new columns after that" {
+    let area = ui.tokens.Area { x: 2, y: 3, w: 40, h: 4 }
+    let cell = Cell { width: 10, height: 20 }
+    let line = Trace { history: [500 for _ in 0..600], max: 1000, ink: LINE_INK }
+    let start: u64 = 50_000_000_000
+    let pace = Pace.start(start)
+    let strips = Strips {}
+    let first = std.bytes.Bytes.with_capacity(64)
+    strips.draw(mut first, "CPU", 0, area, cell, .Blood, [line.clone()], pace.last)
+    strips.move_to(mut first, pace, start)
+    let sent = std.text.from_utf8_lossy(first.view_of())
+    assert sent.contains("a=t,i=4200,s=420,v=80") && sent.contains("\u{1b}[4;3H\u{1b}_Ga=p,i=4200,p=1,")
+    pace.count(start + GRAPH_NS)
+    let next = std.bytes.Bytes.with_capacity(64)
+    strips.draw(mut next, "CPU", 0, area, cell, .Blood, [line.clone()], pace.last)
+    let sent_next = std.text.from_utf8_lossy(next.view_of())
+    assert !sent_next.contains("a=t") && sent_next.contains("a=f,r=1,X=1,i=4200") && next.len() < 200
+    // Another size or look is a new picture, and what leaves the screen is gone.
+    let other = std.bytes.Bytes.with_capacity(64)
+    strips.draw(mut other, "CPU", 0, area, cell, .Chart, [line.clone()], pace.last)
+    assert std.text.from_utf8_lossy(other.view_of()).contains("a=d,d=I,i=4200") && std.text.from_utf8_lossy(other.view_of()).contains("a=t,i=4200")
+    let gone = std.bytes.Bytes.with_capacity(64)
+    strips.keep(mut gone, [])
+    assert std.text.from_utf8_lossy(gone.view_of()).contains("a=d,d=I,i=4200")
+}
+
+test "only the right answer turns on the pixels" {
+    assert is_image_answer(b"\x1b_Gi=4298;OK\x1b\\")
+    assert !is_image_answer(b"\x1b_Gi=4298;EINVAL:no\x1b\\") && !is_image_answer(b"\x1b_Gi=1;OK\x1b\\") && !is_image_answer(b"")
+}
+
+test "with pixels, the paper is empty and the layout tells where it is" {
+    let s = big_state(6, 2)
+    s.pixels = true
+    let app = tui.TestApp.new<Msg>(160, 45)
+    app.draw { mut v => draw(mut s, mut v) }
+    for label in ["CPU", "MEM", "NET"] {
+        let .Some(area) = app.rt.node_rect(paper_id(label)) else { assert false; return }
+        assert area.w > 100 && area.h >= 3 && app.row(area.y.to_u64()).contains(label)
+    }
+    for dots in ["⠉", "⣀", "⠤", "⠒", "⡇", "⢸"] { assert !app.contains(dots) }
+}

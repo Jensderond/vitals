@@ -154,6 +154,18 @@ test "a trace is one line without gaps" {
     assert trace([], 100, 2, 1) == [[0u32, 0]] && trace([1], 0, 0, 0).len() == 0
 }
 
+test "old traffic looks the same after a new peak" {
+    assert traffic_level(0) == 0 && traffic_level(1024) == 0
+    assert traffic_level(1024 * 1024) == 500 && traffic_level(1024 * 1024 * 1024) == 1000 && traffic_level(std.u64.MAX) == 1000
+    assert traffic_level(20_000) < traffic_level(40_000)
+    let s = sample_state()
+    s.sampler.down_history = [5_000, 200_000, 20_000]
+    s.sampler.up_history = [0, 0, 0]
+    let before = s.traces("NET", Look.Blood.skin())[0].history.clone()
+    s.sampler.down_history.push(900_000_000)
+    assert s.traces("NET", Look.Blood.skin())[0].history.slice(0, 3) == before
+}
+
 test "the newest point of a graph glides to its value" {
     let s = sample_state()
     s.glide = 0

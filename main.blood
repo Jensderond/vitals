@@ -22,19 +22,6 @@ const USAGE: str = """
 
     """
 
-/// How often the screen is drawn. This is more often than the graphs move, so that their newest point can glide.
-priv const TICK_MS: u64 = 33
-/// How often the graphs move by one point.
-priv const GRAPH_NS: u64 = 100_000_000
-/// How long to wait for a sample that should come early, such as the second one.
-priv const SOON_NS: u64 = 500_000_000
-/// How often the list and the figures change. Any faster, and rows move away while you reach for them.
-priv const SAMPLE_NS: u64 = 2_000_000_000
-/// A tick can come slightly early. Waiting for the next one would leave a gap in the graphs.
-priv const EARLY_NS: u64 = 20_000_000
-/// How long to wait for the terminal to tell its background, before starting in the dark look.
-priv const ANSWER_NS: u64 = 300_000_000
-
 /// The plain text that `--once` prints.
 pub fn report(s: Sampler) -> str {
     let m = s.memory
@@ -88,74 +75,7 @@ pub fn main() -> u8 {
         state.refresh()
         start_update_check()
 
-        let config = tui.RunConfig { title: "vitals", tick_ms: TICK_MS }
-        let rt = tui.Runtime.new<Msg>(40, 20, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
-        let wake = terminal.WakeChannel.open()
-        defer terminal.WakeChannel.close(move wake)
-        let inbox = std.sync.Channel.new<Msg>(1)
-        defer std.sync.Channel.release(inbox)
-
-        // The list takes too long to read between two frames, so another thread does that.
-        let first = std.sync.Channel.new<Sampler>(1)
-        defer std.sync.Channel.release(first)
-        let asks = std.sync.Channel.new<Ask>(1)
-        defer std.sync.Channel.release(asks)
-        let answers = std.sync.Channel.new<Answer>(1)
-        defer std.sync.Channel.release(answers)
-        let _ = first.try_send(state.sampler.clone())
-
-        // The first frame has no CPU usage yet, so the second sample comes soon.
-        let started = std.sys.Clock.now()
-        let reader = Reader { next_list: started + SOON_NS }
-        let next_graph = started + GRAPH_NS
-        let graphed_at = started
-        let was_on_dashboard = false
-        let was_with_gpu = false
-        let status = scope {
-            let reading = fork { read_in_background(first, asks, answers) }
-            let status = tui.run(
-                mut rt, mut state, config, wake, inbox,
-                { mut s, mut v =>
-                    let now = std.sys.Clock.now()
-                    if now - started >= ANSWER_NS { s.is_waiting = false }
-                    // Look again soon after stopping a process, to show whether it worked.
-                    if s.carry_out_stop() { reader.look_again(now + SOON_NS) }
-                    let on_dashboard = s.shows_dashboard(v.cols, v.rows)
-                    let with_gpu = on_dashboard || s.gpu_first
-                    if now + EARLY_NS >= next_graph {
-                        next_graph = now + GRAPH_NS
-                        s.sampler.sample_graphs(now, on_dashboard, with_gpu)
-                        graphed_at = now
-                    }
-                    s.glide = std.num.min((now - graphed_at) * 1000 / GRAPH_NS, 1000)
-                    let sampled = false
-                    if answers.try_recv() is .Ok(answer) {
-                        sampled = s.on_answer(answer, reader.on_answer())
-                        if sampled { s.notice = update_notice() }
-                    }
-                    // The dashboard needs more figures, and gets them as soon as it opens.
-                    if on_dashboard && !was_on_dashboard { reader.needs_devices = true }
-                    if reader.next_ask(now, SAMPLE_NS, on_dashboard) is .Some(ask) { let _ = asks.try_send(ask) }
-                    if with_gpu && (sampled || !was_with_gpu) { s.sampler.sample_gpu(now, !was_with_gpu) }
-                    s.read_states()
-                    was_on_dashboard = on_dashboard
-                    was_with_gpu = with_gpu
-                    draw(mut s, mut v)
-                },
-                { mut s, move msg => s.update(msg) },
-                { mut s, ev, input =>
-                    if ev is .Paste { span } {
-                        let from = span.off.to_u64()
-                        s.on_paste(std.text.from_utf8_lossy(input[from..from + span.len.to_u64()]))
-                    } else { s.on_event(ev) }
-                },
-            )
-            // The reader stops at the next question or answer, and this waits for that.
-            std.sync.Channel.close(asks)
-            std.sync.Channel.close(answers)
-            std.tasks.Task.join_ok(move reading)
-            status
-        }
+        let status = run_live(mut state)
         if status == 0 { 0 } else {
             std.sys.Stdio.eprintln("vitals: the live view needs a terminal. Try vitals --once.")
             1

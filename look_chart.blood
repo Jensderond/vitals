@@ -15,15 +15,17 @@ pub struct Trace {
     pub ink: ui.tokens.PackedColor
 }
 
-/// The lines in the graph with this label, the one on top first.
-pub fn State.traces(s: State, label: str, skin: Skin) -> Vec<Trace> {
+priv fn newest(history: Vec<u64>, count: u64) -> Vec<u64> { history.slice(history.len().saturating_sub(count), history.len()) }
+
+/// The newest `count` samples of the lines in the graph with this label, the one on top first.
+pub fn State.traces(s: State, label: str, skin: Skin, count: u64) -> Vec<Trace> {
     let ink = if skin.look == .Blood { skin.accent } else { skin.ink }
     if label == "NET" {
-        let down = [traffic_level(rate) for rate in s.sampler.down_history]
-        let up = [traffic_level(rate) for rate in s.sampler.up_history]
+        let down = [traffic_level(rate) for rate in newest(s.sampler.down_history, count)]
+        let up = [traffic_level(rate) for rate in newest(s.sampler.up_history, count)]
         return [Trace { history: down, max: 1000, ink }, Trace { history: up, max: 1000, ink: skin.second }]
     }
-    let history = if label == "CPU" { s.sampler.cpu_history.clone() } else if label == "GPU" { s.sampler.gpu_history.clone() } else { s.sampler.mem_history.clone() }
+    let history = if label == "CPU" { newest(s.sampler.cpu_history, count) } else if label == "GPU" { newest(s.sampler.gpu_history, count) } else { newest(s.sampler.mem_history, count) }
     [Trace { history, max: 1000, ink }]
 }
 
@@ -59,7 +61,7 @@ priv fn draw_paper(s: State, mut v: tui.View<Msg>, skin: Skin, label: str, width
 }
 
 priv fn draw_sheet(s: State, mut v: tui.View<Msg>, skin: Skin, label: str, width: u64, height: u64, top: u64) {
-    let traces = if s.pixels { [] } else { s.traces(label, skin) }
+    let traces = if s.pixels { [] } else { s.traces(label, skin, width * 2) }
     let cells = [trace(s.glided(t.history), t.max, width, height) for t in traces]
     // How far down each character the first line is, in dots.
     let surface = [if cells.len() > 0 { surface_at(cells[0], x, height) } else { height * 4 } for x in 0..width]

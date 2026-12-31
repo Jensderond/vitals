@@ -72,6 +72,7 @@ priv fn run_screen(mut s: State, asks: std.sync.Channel<Ask>, answers: std.sync.
     let retry_at: u64 = 0
     let was_on_dashboard = false
     let was_with_gpu = false
+    let cell = Cell.of(size)
     let scratch: [u8; 4096] = [0; 4096]
     let events = Vec.with_capacity<terminal.Event>(64)
     let status: i32 = 0
@@ -114,14 +115,16 @@ priv fn run_screen(mut s: State, asks: std.sync.Channel<Ask>, answers: std.sync.
         }
         if s.pixels && (is_new || has_sample || now >= next_frame) {
             // Keep to the beat, but don't catch up on frames that were missed.
-            next_frame = std.num.max(next_frame + FRAME_NS, now)
+            if now >= next_frame { next_frame = std.num.max(next_frame + FRAME_NS, now) }
             let out = std.bytes.Bytes.with_capacity(1024)
-            if is_new || has_sample { draw_strips(rt, s, mut strips, mut out, Cell.of(h.size()), pace) }
+            if is_new || has_sample { draw_strips(rt, s, mut strips, mut out, cell, pace) }
             strips.move_to(mut out, pace, now)
             if !write_frame(mut h, out) { status = 1; break }
         }
 
-        let wait = std.num.min(pace.next(), if s.pixels { next_frame } else { next_text })
+        // A frame in which no graph moves would be the same picture again, so sleep through those. A sample can
+        // wait for the next frame, because the graphs are further behind than that.
+        let wait = if s.pixels { std.num.max(next_frame, strips.next_move(pace, now)) } else { std.num.min(pace.next(), next_text) }
         if retry_at > 0 { wait = std.num.min(wait, retry_at) }
         let ready = rt.poll_host(mut h, wake, rt.keys.wait_deadline(wait), mut scratch)
         if ready < 0 { status = 1; break }
@@ -130,6 +133,7 @@ priv fn run_screen(mut s: State, asks: std.sync.Channel<Ask>, answers: std.sync.
             let out = std.bytes.Bytes.with_capacity(256)
             strips.reset(mut out)
             if !write_frame(mut h, out) { status = 1; break }
+            cell = Cell.of(h.size())
             rt.mark_dirty()
         }
         let heard = std.sys.Clock.now()
@@ -158,7 +162,6 @@ priv fn run_screen(mut s: State, asks: std.sync.Channel<Ask>, answers: std.sync.
             }
         }
         // Without the size of a character there is no telling how big an image has to be.
-        let cell = Cell.of(h.size())
         let pixels = knows_images && cell.width > 0 && cell.height > 0
         if pixels != s.pixels { s.pixels = pixels; rt.mark_dirty() }
     }
@@ -184,7 +187,8 @@ priv fn draw_strips(rt: tui.Runtime<Msg>, s: State, mut strips: Strips, mut out:
             let .Some(area) = rt.node_rect(paper_id(PAPERS[i])) else { continue }
             if area.w == 0 || area.h == 0 { continue }
             shown.push(PAPERS[i].clone())
-            strips.draw(mut out, PAPERS[i], i, area, cell, s.look, s.traces(PAPERS[i], skin), pace.last)
+            let needed = strips.needs(PAPERS[i], area, cell, s.look, pace.last)
+            if needed > 1 { strips.draw(mut out, PAPERS[i], i, area, cell, s.look, s.traces(PAPERS[i], skin, needed), pace.last) }
         }
     }
     strips.keep(mut out, shown)

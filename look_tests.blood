@@ -161,9 +161,9 @@ test "old traffic looks the same after a new peak" {
     let s = sample_state()
     s.sampler.down_history = [5_000, 200_000, 20_000]
     s.sampler.up_history = [0, 0, 0]
-    let before = s.traces("NET", Look.Blood.skin())[0].history.clone()
+    let before = s.traces("NET", Look.Blood.skin(), 600)[0].history.clone()
     s.sampler.down_history.push(900_000_000)
-    assert s.traces("NET", Look.Blood.skin())[0].history.slice(0, 3) == before
+    assert s.traces("NET", Look.Blood.skin(), 600)[0].history.slice(0, 3) == before
 }
 
 test "the newest point of a graph glides to its value" {

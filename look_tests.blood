@@ -211,3 +211,63 @@ test "a terminal that doesn't tell its background gets the dark look" {
         assert !s.is_waiting && s.look == .Blood
     }
 }
+
+/// Where two screens differ, if anywhere. A space has no ink, so its color doesn't matter.
+priv fn difference(a: terminal.Grid, b: terminal.Grid, cols: u64, rows: u64) -> str {
+    for y in 0..rows {
+        for x in 0..cols {
+            let (left, right) = (terminal.cell_style(a, x, y), terminal.cell_style(b, x, y))
+            let text = terminal.cell_text(a, x, y)
+            if text != terminal.cell_text(b, x, y) || left.bg != right.bg || left.attr != right.attr || (text != " " && left.fg != right.fg) { return "$x,$y" }
+        }
+    }
+    ""
+}
+
+test "drawing only the graphs gives the same screen as drawing everything" {
+    for look in [Look.Blood, Look.Chart] {
+        for (cols, rows) in [(160u16, 50u16), (110, 24), (45, 30)] {
+            for with_gpu in [false, true] {
+                let s = big_state(6, 2)
+                s.look = look
+                if with_gpu { s.sampler.gpu = .Some(Gpu { load: 300, cores: 20 }) }
+                s.gpu_first = with_gpu
+                let app = tui.TestApp.new<Msg>(cols, rows)
+                app.draw { mut v => draw(mut s, mut v) }
+                let changed: u64 = 0
+                for i in 0..12u64 {
+                    for history in [i * 370 % 1000, 480] { add_sample(mut s.sampler.cpu_history, history) }
+                    add_sample(mut s.sampler.mem_history, 400 + i * 40)
+                    add_sample(mut s.sampler.gpu_history, i * 210 % 1000)
+                    add_sample(mut s.sampler.down_history, i * i * 90_000)
+                    add_sample(mut s.sampler.up_history, 5_000_000 / (i + 1))
+                    s.glide = i * 90
+                    s.repaint_papers(mut app.rt)
+                    if app.rt.commit() > 0 { changed += 1 }
+                    let whole = tui.TestApp.new<Msg>(cols, rows)
+                    whole.draw { mut v => draw(mut s, mut v) }
+                    assert difference(app.rt.grid, whole.rt.grid, cols.to_u64(), rows.to_u64()) == ""
+                }
+                assert changed == 12
+            }
+        }
+    }
+}
+
+test "a point that moves less than a dot doesn't glide" {
+    let s = big_state(6, 2)
+    let app = tui.TestApp.new<Msg>(160, 50)
+    for history in [500u64, 501] { for _ in 0..3 { add_sample(mut s.sampler.cpu_history, history); add_sample(mut s.sampler.mem_history, history) } }
+    s.sampler.down_history = [0, 0]
+    s.sampler.up_history = [0, 0]
+    app.draw { mut v => draw(mut s, mut v) }
+    s.glide = 0
+    assert !s.is_gliding(app.rt)
+    add_sample(mut s.sampler.cpu_history, 900)
+    assert s.is_gliding(app.rt)
+    s.glide = 1000
+    assert !s.is_gliding(app.rt)
+    s.glide = 0
+    s.pixels = true
+    assert !s.is_gliding(app.rt)
+}

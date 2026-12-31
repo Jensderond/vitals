@@ -7,8 +7,8 @@ namespace vitals
 
 /// How often the graphs in pixels move.
 priv const FRAME_NS: u64 = 16_666_667
-/// How often the screen is drawn when the graphs are text. This is more often than they move, so that their
-/// newest point can glide.
+/// How often the graphs are drawn when they are text and their newest point glides. This is more often than they
+/// move.
 priv const TEXT_FRAME_NS: u64 = 33_000_000
 /// How long to wait for a sample that should come early, such as the second one.
 priv const SOON_NS: u64 = 500_000_000
@@ -68,6 +68,7 @@ priv fn run_screen(mut s: State, asks: std.sync.Channel<Ask>, answers: std.sync.
     let strips = Strips {}
     let knows_images = false
     let next_text = started
+    let is_gliding = false
     let next_frame = started
     let retry_at: u64 = 0
     let was_on_dashboard = false
@@ -102,16 +103,20 @@ priv fn run_screen(mut s: State, asks: std.sync.Channel<Ask>, answers: std.sync.
         was_on_dashboard = on_dashboard
         was_with_gpu = with_gpu
 
-        if !s.pixels && now >= next_text {
-            next_text = now + TEXT_FRAME_NS
-            rt.mark_dirty()
-        }
         let is_new = rt.is_dirty() && now >= retry_at
         if is_new {
             s.glide = pace.glide(now)
             s.read_states()
             if !show(mut rt, mut h, mut s, now) { status = 1; break }
             retry_at = if rt.is_dirty() { now + RETRY_NS } else { 0 }
+        } else if !s.pixels && !rt.is_dirty() && (has_sample || (is_gliding && now >= next_text)) {
+            s.glide = pace.glide(now)
+            s.repaint_papers(mut rt)
+            if rt.commit() > 0 && !rt.flush(mut h) { status = 1; break }
+        }
+        if !s.pixels && (is_new || has_sample || now >= next_text) {
+            is_gliding = s.is_gliding(rt)
+            next_text = now + TEXT_FRAME_NS
         }
         if s.pixels && (is_new || has_sample || now >= next_frame) {
             // Keep to the beat, but don't catch up on frames that were missed.
@@ -124,7 +129,7 @@ priv fn run_screen(mut s: State, asks: std.sync.Channel<Ask>, answers: std.sync.
 
         // A frame in which no graph moves would be the same picture again, so sleep through those. A sample can
         // wait for the next frame, because the graphs are further behind than that.
-        let wait = if s.pixels { std.num.max(next_frame, strips.next_move(pace, now)) } else { std.num.min(pace.next(), next_text) }
+        let wait = if s.pixels { std.num.max(next_frame, strips.next_move(pace, now)) } else if is_gliding { std.num.min(pace.next(), next_text) } else { pace.next() }
         if retry_at > 0 { wait = std.num.min(wait, retry_at) }
         let ready = rt.poll_host(mut h, wake, rt.keys.wait_deadline(wait), mut scratch)
         if ready < 0 { status = 1; break }

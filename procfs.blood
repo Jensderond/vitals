@@ -39,6 +39,27 @@ priv fn number_at(words: Vec<str>, i: u64) -> u64 {
     if i < words.len() { std.num.parse_u64(words[i]) ?? 0 } else { 0 }
 }
 
+priv fn is_blank(byte: u8) -> bool { byte == ' ' || byte == '\t' || byte == '\n' }
+
+/// The next word of `text` from `at` on, as where it starts and ends, and moves `at` there. Without more words,
+/// both are the end of the text.
+///
+/// There are a few files for each process, so this doesn't make a list of all words to use some of them.
+priv fn next_word(text: [u8], mut at: u64) -> (u64, u64) {
+    while at < text.len() && is_blank(text[at]) { at += 1 }
+    let start = at
+    while at < text.len() && !is_blank(text[at]) { at += 1 }
+    (start, at)
+}
+
+priv fn skip_words(text: [u8], mut at: u64, count: u64) { for _ in 0..count { let _ = next_word(text, mut at) } }
+
+/// The next word of `text` from `at` on as a number, or 0 when it isn't one.
+pub fn next_number(text: str, mut at: u64) -> u64 {
+    let (start, end) = next_word(text, mut at)
+    if start == end { 0 } else { std.num.parse_u64(text[start..end]) ?? 0 }
+}
+
 /// `part` of `whole` in permille, 0 when `whole` is 0.
 pub fn permille(part: u64, whole: u64) -> u64 {
     if whole == 0 { 0 } else { part * 1000 / whole }
@@ -49,12 +70,17 @@ pub fn parse_cpu(text: str) -> Vec<CpuTicks> {
     let out: Vec<CpuTicks> = []
     for line in text.lines() {
         if !line.starts_with("cpu") { continue }
-        let words = std.text.split_whitespace(line)
+        let at: u64 = 0
+        skip_words(line, mut at, 1)
         // user nice system idle iowait irq softirq steal. The guest fields after these are
         // already counted in user and nice.
         let total: u64 = 0
-        for i in 1..9 { total += number_at(words, i) }
-        let idle = number_at(words, 4) + number_at(words, 5)
+        let idle: u64 = 0
+        for i in 1..9 {
+            let ticks = next_number(line, mut at)
+            total += ticks
+            if i == 4 || i == 5 { idle += ticks }
+        }
         out.push(CpuTicks { busy: total - idle, total })
     }
     out
@@ -62,15 +88,19 @@ pub fn parse_cpu(text: str) -> Vec<CpuTicks> {
 
 pub fn parse_memory(text: str) -> Memory {
     let m = Memory {}
-    for line in text.lines() {
-        let words = std.text.split_whitespace(line)
-        if words.len() < 2 { continue }
-        let kb = number_at(words, 1)
-        if words[0] == "MemTotal:" { m.total_kb = kb }
-        if words[0] == "MemAvailable:" { m.available_kb = kb }
-        if words[0] == "SwapTotal:" { m.swap_total_kb = kb }
-        if words[0] == "SwapFree:" { m.swap_free_kb = kb }
-        if words[0] == "Buffers:" || words[0] == "Cached:" || words[0] == "SReclaimable:" { m.cached_kb += kb }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? text.len()
+        let (start, colon) = next_word(text, mut at)
+        match text[start..colon] {
+            "MemTotal:" => { m.total_kb = next_number(text, mut at) }
+            "MemAvailable:" => { m.available_kb = next_number(text, mut at) }
+            "SwapTotal:" => { m.swap_total_kb = next_number(text, mut at) }
+            "SwapFree:" => { m.swap_free_kb = next_number(text, mut at) }
+            "Buffers:" | "Cached:" | "SReclaimable:" => { m.cached_kb += next_number(text, mut at) }
+            _ => {}
+        }
+        at = std.num.max(at, end + 1)
     }
     m
 }
@@ -84,22 +114,32 @@ pub fn parse_pid_stat(text: str) -> Option<PidStat> {
     let open = text.find("(") ?? text.len()
     let close = std.text.rfind(text, ")") ?? 0
     if open >= close { return .None }
-    let words = std.text.split_whitespace(text[close + 1..text.len()])
-    if words.len() < 20 { return .None }
+    let at = close + 1
+    let (state_start, state_end) = next_word(text, mut at)
+    skip_words(text, mut at, 5)
+    let flags = next_number(text, mut at)
+    skip_words(text, mut at, 4)
+    let ticks = next_number(text, mut at) + next_number(text, mut at)
+    skip_words(text, mut at, 4)
+    let threads = next_number(text, mut at)
+    skip_words(text, mut at, 1)
+    let (start, end) = next_word(text, mut at)
+    if start == end { return .None }
     .Some(PidStat {
         comm: text[open + 1..close].clone(),
-        state: words[0].clone(),
-        kernel: (number_at(words, 6) & PF_KTHREAD) != 0,
-        ticks: number_at(words, 11) + number_at(words, 12),
-        threads: number_at(words, 17),
-        start: number_at(words, 19),
+        state: text[state_start..state_end].clone(),
+        kernel: (flags & PF_KTHREAD) != 0,
+        ticks, threads,
+        start: std.num.parse_u64(text[start..end]) ?? 0,
     })
 }
 
 /// Reads `/proc/PID/statm` as `(resident, shared)` pages.
 pub fn parse_statm(text: str) -> (u64, u64) {
-    let words = std.text.split_whitespace(text)
-    (number_at(words, 1), number_at(words, 2))
+    let at: u64 = 0
+    skip_words(text, mut at, 1)
+    let resident = next_number(text, mut at)
+    (resident, next_number(text, mut at))
 }
 
 /// The user that a process runs as, from `/proc/PID/status`.

@@ -106,6 +106,8 @@ pub struct Sampler {
     priv recent_ticks: Vec<CpuTicks> = []
     priv recent_traffic: Vec<TrafficAt> = []
     priv recent_gpu: Vec<u64> = []
+    /// The page size on Linux, once it is known.
+    priv page_kb: u64 = 0
     priv mach: MachPorts = MachPorts {}
     priv list: ProcList = ProcList {}
     priv footprints: Footprints = Footprints {}
@@ -134,7 +136,7 @@ pub fn Sampler.problem(s: Sampler) -> Option<str> {
 /// Takes a reading. CPU usage covers the time since the previous one.
 pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, MacSys, Ledger } {
     let is_mac = std.os.target() is .MacOs
-    let r = if is_mac { read_macos(mut s.mach, mut s.list, mut s.footprints) } else { read_linux() }
+    let r = if is_mac { read_macos(mut s.mach, mut s.list, mut s.footprints) } else { read_linux(mut s.page_kb) }
     let had_previous = s.ticks.len() > 0 && s.ticks.len() == r.ticks.len()
     if had_previous {
         s.cpu = usage(s.ticks[0], r.ticks[0])
@@ -197,7 +199,7 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
 /// Only the dashboard has `with_devices`, and `with_gpu` is for every screen that shows the GPU.
 pub fn Sampler.sample_graphs(mut s: Sampler, now: u64, with_devices: bool, with_gpu: bool) needs { std.sys.Fs, MacSys } {
     let is_mac = std.os.target() is .MacOs
-    let ticks = if is_mac { read_core_ticks(mut s.mach) } else { parse_cpu(read_or_empty("/proc/stat")) }
+    let ticks = if is_mac { read_core_ticks(mut s.mach) } else { parse_cpu(first_line(read_or_empty("/proc/stat"))) }
     if ticks.len() > 0 {
         // All graphs start together, so that one column is the same moment in each.
         if s.recent_ticks.len() > 0 {
@@ -228,6 +230,9 @@ pub fn Sampler.sample_graphs(mut s: Sampler, now: u64, with_devices: bool, with_
     s.recent_traffic.push(TrafficAt { at: now, traffic })
     keep_last(mut s.recent_traffic, SPAN)
 }
+
+/// All cores together, in `/proc/stat`.
+priv fn first_line(text: str) -> str { text[0..text.find("\n") ?? text.len()].clone() }
 
 priv fn keep_last<T: std.Clone>(mut values: Vec<T>, count: u64) {
     if values.len() > count { values = values.slice(values.len() - count, values.len()) }

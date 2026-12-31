@@ -38,7 +38,8 @@ pub fn words_from(text: str, first: u64, count: u64) -> str {
 /// `page_kb` is the page size, or 0 to find it out, after which it stays the same. Asking for that takes the
 /// kernel as long as the files of 20 processes.
 pub fn read_linux(mut page_kb: u64) -> Reading needs { std.sys.Fs } {
-    let ticks = parse_cpu(read_or_empty("/proc/stat"))
+    let stat_text = read_or_empty("/proc/stat")
+    let ticks = parse_cpu(stat_text)
     let uptime = first_word(read_or_empty("/proc/uptime"))
     let uptime_seconds = std.num.parse_u64(uptime[0..uptime.find(".") ?? 0]) ?? 0
     // Processes and cores count the same ticks, and all cores together count one per core.
@@ -53,7 +54,7 @@ pub fn read_linux(mut page_kb: u64) -> Reading needs { std.sys.Fs } {
         let (resident, shared) = if stat.kernel { (0u64, 0u64) } else { parse_statm(read_or_empty("/proc/$pid/statm")) }
         procs.push(ProcReading {
             pid, start: stat.start, comm: stat.comm.clone(), state: stat.state.clone(),
-            threads: stat.threads, time: stat.ticks, clock, kernel: stat.kernel,
+            threads: stat.threads, time: stat.ticks, ended: stat.ended, parent: stat.parent, clock, kernel: stat.kernel,
             mem_kb: resident * page_kb, shared_kb: shared * page_kb,
             age: uptime_seconds.saturating_sub(stat.start / TICKS_PER_SECOND),
         })
@@ -64,6 +65,7 @@ pub fn read_linux(mut page_kb: u64) -> Reading needs { std.sys.Fs } {
         uptime: uptime_seconds,
         host: first_word(read_or_empty("/proc/sys/kernel/hostname")),
         clock_rate: std.num.max(ticks.len(), 2) - 1,
+        programs: parse_program_ticks(stat_text),
         ticks, procs,
     }
 }

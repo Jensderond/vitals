@@ -149,6 +149,12 @@ Network figures leave out containers and VPNs, because their traffic also goes
 through a real network card. Disks leave out network drives and the
 simulators of Xcode.
 
+## Related projects
+
+- **[Bigstuff](https://github.com/Jensderond/bigstuff)** — Frees up disk space on
+  your Mac, with the same look. It finds `node_modules`, builds, caches, old Git
+  worktrees, and unused Docker data, and never touches what Git tracks.
+
 ## Building from source
 
 You need [Blood](https://github.com/anomalyco/blood) 0.0.28 and a C compiler:

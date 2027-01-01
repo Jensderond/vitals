@@ -1,0 +1,90 @@
+/// The CPU time of programs that ended between two readings, such as the compilers of a build.
+///
+/// They are gone by the time anybody lists the processes. But when a process ends, Linux adds all the CPU
+/// time that it ever used to the process that waited for it, so the time shows up at the parent.
+namespace vitals
+
+pub struct Ended {
+    /// For each process in the new reading, the ticks of the programs it waited for since the one before.
+    pub ticks: Vec<u64>
+    /// The ticks that belong to no process at all, because nobody waited for the program.
+    pub rest: u64
+}
+
+/// Compares two readings. `programs` is what everything together used between them, and `since` is how
+/// many seconds apart they are.
+///
+/// A program that was listed before it ended has already had most of its time shown. That part comes off
+/// again, or a build of an hour would show up all at once in the shell that started it.
+pub fn ended_since(before: Vec<Proc>, now: Vec<ProcReading>, programs: u64, since: u64) -> Ended {
+    let was: Map<u64, u64> = Map.new()
+    for i in 0..before.len() { was.insert(before[i].pid, i) }
+    // Where the processes that are still there are in `now`.
+    let still: Map<u64, u64> = Map.new()
+    let ticks: Vec<u64> = []
+    let listed: u64 = 0
+    for i in 0..now.len() {
+        let known = was.lookup(now[i].pid)
+        if known is .Some(at) && before[at].start == now[i].start {
+            still.insert(now[i].pid, i)
+            ticks.push(now[i].ended.saturating_sub(before[at].ended))
+            listed += now[i].time.saturating_sub(before[at].ticks)
+        } else if now[i].age <= since {
+            ticks.push(now[i].ended)
+            listed += now[i].time
+        } else {
+            ticks.push(0)
+        }
+    }
+    for i in 0..before.len() {
+        if still.contains(before[i].pid) { continue }
+        // Its parent waited for it, or when that is gone too, one of the processes above that.
+        let shown = before[i].ticks + before[i].ended
+        let parent = before[i].parent
+        for _ in 0..before.len() {
+            let .Some(at) = was.lookup(parent) else { break }
+            if still.lookup(parent) is .Some(to) {
+                let part = std.num.min(shown, ticks[to])
+                ticks[to] -= part
+                shown -= part
+            }
+            if shown == 0 { break }
+            parent = before[at].parent
+        }
+    }
+    // A process can wait for one that was never listed, such as a program of another user on a system that
+    // hides those. All the time that it ever used then seems to be from just now. So nobody gets more than
+    // there is, and the smallest amounts, which are the most likely to be right, go first.
+    let left = programs.saturating_sub(listed)
+    let order = [i for i in 0..ticks.len() if ticks[i] > 0]
+    order.sort_by { a, b => ticks[a].cmp(ticks[b]) }
+    for i in order {
+        ticks[i] = std.num.min(ticks[i], left)
+        left -= ticks[i]
+    }
+    Ended { ticks, rest: left }
+}
+
+/// From this much on, in permille of one core, the rest gets a row of its own. Linux counts the total and
+/// the processes in different ways, so there is always a small difference.
+priv const MIN_REST: u64 = 100
+/// The same, as a part of everything that is in use.
+priv const MIN_REST_PART: u64 = 20
+
+/// A row for the rest, if that is worth one. `rest` and `all` are in permille of one core.
+///
+/// Whoever sees no threads of the kernel is in a container, or on a system that hides the processes of
+/// others. The rest is then mostly from programs that are still running.
+pub fn rest_proc(rest: u64, all: u64, sees_kernel: bool) -> Option<Proc> {
+    if !sees_kernel || rest < std.num.max(MIN_REST, all / MIN_REST_PART) { return .None }
+    .Some(Proc {
+        pid: NO_PID, start: 0, comm: "short-lived", name: "short-lived", command: "programs that ended before Vitals saw them",
+        state: "S", threads: 0, ticks: 0, cpu: rest, mem_kb: 0, shared_kb: 0, age: 0, own: false,
+    })
+}
+
+/// The PID of the row that isn't a process.
+priv const NO_PID: u64 = 0
+
+/// Whether this is a process, and not the row from `rest_proc`.
+pub fn Proc.is_real(p: Proc) -> bool { p.pid != NO_PID }

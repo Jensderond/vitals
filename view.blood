@@ -256,7 +256,7 @@ pub fn State.update(mut s: State, msg: Msg) -> tui.Action {
             s.apply_search()
         }
         .AskStop => {
-            if s.open_process() is .Some(i) {
+            if s.open_process() is .Some(i) && s.sampler.procs[i].is_real() {
                 s.pin(i)
                 s.stop = .Ask { force: s.ignored_stop() }
             }

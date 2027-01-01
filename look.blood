@@ -343,6 +343,9 @@ priv fn skin_button(mut v: tui.View<Msg>, skin: Skin, label: str, danger: bool, 
     v.on_click(msg)
 }
 
+/// What the details say about the row from `rest_proc`.
+priv const REST_TEXT: str = "These programs ended so soon that Vitals never saw them, and the program that started them didn't wait for them. So there is no telling which ones they were."
+
 /// The same details as in the classic look: what the app uses, its processes, and how to stop one.
 priv fn skin_detail(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, key: str) {
     let members = s.members()
@@ -358,7 +361,10 @@ priv fn skin_detail(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, 
     v.col(tui.Box { width: .Fill, height: .Fill, clip: true }) { mut v =>
         if open is .Some(i) {
             skin_totals(s, mut v, skin, area, [i].to_vec())
-            skin_process(mut s, mut v, skin, area, i)
+            if s.sampler.procs[i].is_real() { skin_process(mut s, mut v, skin, area, i) } else {
+                if roomy { blank(mut v) }
+                v.text(REST_TEXT, .{ width: .Fill, wrap: true, foreground: skin.ink })
+            }
         } else if members.len() == 0 || s.detail_pid > 0 {
             v.text(if s.stop is .Sent { .. } { "Stopped." } else { "No longer running." }, .{ foreground: skin.ink })
         } else {
@@ -366,7 +372,7 @@ priv fn skin_detail(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, 
             skin_processes(mut s, mut v, skin, area, members, area.rows.to_u64().saturating_sub(used))
         }
     }
-    if open is .Some(i) { skin_stop(s, mut v, skin, area, i, roomy) } else if roomy { skin_button(mut v, skin, "← Back to list", false, .Back) }
+    if open is .Some(i) && s.sampler.procs[i].is_real() { skin_stop(s, mut v, skin, area, i, roomy) } else if roomy { skin_button(mut v, skin, "← Back to list", false, .Back) }
 }
 
 priv fn skin_totals(s: State, mut v: tui.View<Msg>, skin: Skin, area: Area, members: Vec<u64>) -> u64 {
@@ -407,6 +413,10 @@ priv fn skin_process(mut s: State, mut v: tui.View<Msg>, skin: Skin, area: Area,
         skin_field(mut v, skin, "Started", "${if age < 60 { fmt_age(age) } else { fmt_uptime(age) }} ago")
         skin_field(mut v, skin, "State", state_name(s.sampler.procs[i].state))
         if s.sampler.procs[i].threads > 0 { skin_field(mut v, skin, "Threads", "${s.sampler.procs[i].threads}") }
+        // This stays once it is there, so that the lines below it don't move.
+        if area.rows >= ROOMY_ROWS && s.sampler.procs[i].ended > 0 {
+            skin_field(mut v, skin, "Ended", "${if s.sampler.ready { fmt_percent(s.sampler.procs[i].ended_cpu) } else { "..." }} CPU by programs it ran")
+        }
         if area.rows >= ROOMY_ROWS { blank(mut v) }
         v.text("Command", .{ foreground: skin.soft })
     }

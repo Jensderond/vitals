@@ -11,10 +11,16 @@ pub struct Proc {
     pub state: str
     pub threads: u64
     pub ticks: u64
+    /// The ticks of the programs that it started and that have ended. Only on Linux.
+    pub ended: u64 = 0
+    /// The PID of the process that started it. Only on Linux.
+    pub parent: u64 = 0
     /// When `ticks` was read.
     pub clock: u64 = 0
-    /// Permille of one core, so a process that fills two cores has 2000.
+    /// Permille of one core, so a process that fills two cores has 2000. This includes `ended_cpu`.
     pub cpu: u64
+    /// The part of `cpu` from programs that it started and that ended since the reading before.
+    pub ended_cpu: u64 = 0
     pub mem_kb: u64
     /// The part of `mem_kb` that other processes can share.
     pub shared_kb: u64
@@ -28,6 +34,8 @@ pub struct Proc {
 pub struct Reading {
     /// All cores together first, then one entry per core.
     pub ticks: Vec<CpuTicks> = []
+    /// The ticks that went to programs, over all cores. Only on Linux.
+    pub programs: u64 = 0
     pub memory: Memory = Memory {}
     pub load: str = ""
     pub uptime: u64 = 0
@@ -50,6 +58,10 @@ pub struct ProcReading {
     pub threads: u64 = 0
     /// CPU time used since the process started.
     pub time: u64
+    /// The same for the programs that it started and that have ended. Only on Linux.
+    pub ended: u64 = 0
+    /// The PID of the process that started it. Only on Linux.
+    pub parent: u64 = 0
     /// When `time` was read, on a clock for turning it into usage. On macOS not all processes are
     /// read at the same moment.
     pub clock: u64 = 0
@@ -101,6 +113,7 @@ pub struct Sampler {
     priv traffic_at: u64 = 0
     priv disks_at: u64 = 0
     priv ticks: Vec<CpuTicks> = []
+    priv programs: u64 = 0
     /// What the last few graph samples saw, the oldest first. The graphs have a pace of their own, so
     /// they can't share the readings behind the figures.
     priv recent_ticks: Vec<CpuTicks> = []
@@ -146,11 +159,22 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
     let user = (std.os.current_euid() ?? 0).to_u64()
     let known: Map<u64, u64> = Map.new()
     for i in 0..s.procs.len() { known.insert(s.procs[i].pid, i) }
+    // On macOS the readings don't have what this needs, and a process has a clock of its own.
+    let is_counted = had_previous && !is_mac
+    let since = r.uptime.saturating_sub(s.uptime)
+    let ended = if is_counted { ended_since(s.procs, r.procs, r.programs.saturating_sub(s.programs), since) } else { Ended { ticks: [], rest: 0 } }
+    let elapsed = if is_counted { r.ticks[0].total.saturating_sub(s.ticks[0].total) } else { 0 }
+    let sees_kernel = false
     let procs: Vec<Proc> = []
-    for p in r.procs {
+    for i in 0..r.procs.len() {
+        let p = r.procs[i]
+        sees_kernel = sees_kernel || p.kernel
         let name = ""
         let command = ""
         let cpu: u64 = 0
+        // A process that wasn't there last time used all its time since then.
+        if is_counted && p.age <= since { cpu = permille(p.time * r.clock_rate, elapsed) }
+        let ended_cpu = if is_counted { permille(ended.ticks[i] * r.clock_rate, elapsed) } else { 0 }
         let same = false
         let own = false
         if known.lookup(p.pid) is .Some(at) {
@@ -179,11 +203,17 @@ pub fn Sampler.sample(mut s: Sampler) needs { std.sys.Fs, std.sys.Process, std.s
         }
         procs.push(Proc {
             pid: p.pid, start: p.start, comm: p.comm.clone(), name, command, state: p.state.clone(),
-            threads: p.threads, ticks: p.time, clock: p.clock, cpu, mem_kb: p.mem_kb, shared_kb: p.shared_kb,
+            threads: p.threads, ticks: p.time, ended: p.ended, parent: p.parent, clock: p.clock,
+            cpu: cpu + ended_cpu, ended_cpu, mem_kb: p.mem_kb, shared_kb: p.shared_kb,
             age: p.age, own,
         })
     }
+    if is_counted {
+        let all = permille(r.programs.saturating_sub(s.programs) * r.clock_rate, elapsed)
+        if rest_proc(permille(ended.rest * r.clock_rate, elapsed), all, sees_kernel) is .Some(rest) { procs.push(rest) }
+    }
     s.procs = procs
+    s.programs = r.programs
     s.ticks = r.ticks.clone()
     s.memory = r.memory
     s.load = r.load.clone()

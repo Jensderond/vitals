@@ -138,6 +138,11 @@ the figures that Activity Monitor shows. If a version of macOS doesn't tell
 those for processes of other users, such as `WindowServer`, Vitals asks `top`,
 and then they are up to 10 seconds old.
 
+On Linux, programs that start and end within 2 seconds, such as the compilers of a
+build, count for the program that started them. Its details tell which part of
+its CPU that is. When Linux doesn't tell who started them, they are together in
+the list as `short-lived`. On macOS they count only in the total.
+
 The GPU figure is for the whole GPU, over the last 2 seconds. macOS doesn't tell
 how busy each GPU core is, or which app uses it.
 

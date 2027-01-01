@@ -52,6 +52,47 @@ test "the graphs move evenly, also when a sample is late" {
     assert pace.next() == start + 9001 * GRAPH_NS
 }
 
+test "a graph moves when it says it will, and not before" {
+    let start: u64 = 50_000_000_000
+    let pace = Pace.start(start)
+    for i in 1..11u64 { pace.count(start + i * GRAPH_NS) }
+    for step in [1u64, 4, 6, 9, 17] {
+        let now = start + 10 * GRAPH_NS + 1_234_567
+        let next = pace.next_move(now, step)
+        assert next > now && next - now <= GRAPH_NS / step + 1
+        assert pace.edge(next - 1, step) == pace.edge(now, step) && pace.edge(next, step) == pace.edge(now, step) + 1
+        // Being right on time counts as moved, so that the loop doesn't wake up for the same column again.
+        assert pace.next_move(next, step) > next
+    }
+    // Without graphs only the next sample matters.
+    let none = Strips {}
+    assert none.next_move(pace, start + 10 * GRAPH_NS) == pace.next()
+}
+
+test "each new column is the same as in a whole picture, also when the line stays level" {
+    let area = ui.tokens.Area { x: 2, y: 3, w: 40, h: 4 }
+    let cell = Cell { width: 10, height: 20 }
+    // Longer than the picture, with level parts, jumps, and a jump right after a level part.
+    let history = [if i % 7 < 4 { 300 } else { i * 137 % 1000 } for i in 0..400u64]
+    let strips = Strips {}
+    let last = FIRST_SAMPLE + 300
+    for sent in 300..340u64 {
+        let all = Trace { history: history.slice(0, sent), max: 1000, ink: LINE_INK }
+        let needed = strips.needs("CPU", area, cell, .Blood, last)
+        let few = Trace { history: history.slice(sent - needed, sent), max: 1000, ink: LINE_INK }
+        let out = std.bytes.Bytes.with_capacity(64)
+        strips.draw(mut out, "CPU", 0, area, cell, .Blood, [few], last)
+        if sent > 300 {
+            let tables = std.compress.deflate.CompressScratch.new()
+            assert needed == 2
+            assert std.text.from_utf8_lossy(out.view_of()).contains(pack(columns([all], last - 1, last, last, cell, 4, true), mut tables))
+        }
+        // It is up to date now, and another size takes a new picture.
+        assert strips.needs("CPU", area, cell, .Blood, last) == 1 && strips.needs("CPU", area, SMALL, .Blood, last) > 40
+        last += 1
+    }
+}
+
 test "the terminal gets a picture once and only new columns after that" {
     let area = ui.tokens.Area { x: 2, y: 3, w: 40, h: 4 }
     let cell = Cell { width: 10, height: 20 }

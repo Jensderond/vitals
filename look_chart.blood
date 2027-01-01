@@ -15,15 +15,17 @@ pub struct Trace {
     pub ink: ui.tokens.PackedColor
 }
 
-/// The lines in the graph with this label, the one on top first.
-pub fn State.traces(s: State, label: str, skin: Skin) -> Vec<Trace> {
+priv fn newest(history: Vec<u64>, count: u64) -> Vec<u64> { history.slice(history.len().saturating_sub(count), history.len()) }
+
+/// The newest `count` samples of the lines in the graph with this label, the one on top first.
+pub fn State.traces(s: State, label: str, skin: Skin, count: u64) -> Vec<Trace> {
     let ink = if skin.look == .Blood { skin.accent } else { skin.ink }
     if label == "NET" {
-        let down = [traffic_level(rate) for rate in s.sampler.down_history]
-        let up = [traffic_level(rate) for rate in s.sampler.up_history]
+        let down = [traffic_level(rate) for rate in newest(s.sampler.down_history, count)]
+        let up = [traffic_level(rate) for rate in newest(s.sampler.up_history, count)]
         return [Trace { history: down, max: 1000, ink }, Trace { history: up, max: 1000, ink: skin.second }]
     }
-    let history = if label == "CPU" { s.sampler.cpu_history.clone() } else if label == "GPU" { s.sampler.gpu_history.clone() } else { s.sampler.mem_history.clone() }
+    let history = if label == "CPU" { newest(s.sampler.cpu_history, count) } else if label == "GPU" { newest(s.sampler.gpu_history, count) } else { newest(s.sampler.mem_history, count) }
     [Trace { history, max: 1000, ink }]
 }
 
@@ -41,7 +43,7 @@ pub fn trace(values: Vec<u64>, max: u64, width: u64, height: u64) -> Vec<Vec<u32
     let first = columns.saturating_sub(values.len())
     let before: u64 = 0
     for at in first..columns {
-        let level = std.num.min(graph_value(values, at, columns), max) * (height * 4 - 1) / std.num.max(max, 1)
+        let level = dot_of(graph_value(values, at, columns), max, height)
         if at == first { before = level }
         // The line goes up and down without gaps.
         let from = if level > before { before + 1 } else { level }
@@ -59,33 +61,94 @@ priv fn draw_paper(s: State, mut v: tui.View<Msg>, skin: Skin, label: str, width
 }
 
 priv fn draw_sheet(s: State, mut v: tui.View<Msg>, skin: Skin, label: str, width: u64, height: u64, top: u64) {
-    let traces = if s.pixels { [] } else { s.traces(label, skin) }
-    let cells = [trace(s.glided(t.history), t.max, width, height) for t in traces]
-    // How far down each character the first line is, in dots.
-    let surface = [if cells.len() > 0 { surface_at(cells[0], x, height) } else { height * 4 } for x in 0..width]
-    for y in 0..height {
+    for line in s.sheet(skin, label, width, height, top) {
         v.rich(strip(width)) { mut v =>
             let b = Brush {}
-            for x in 0..width {
-                // In `Blood` it is wet below the first line.
-                let ground = if skin.look == .Blood && y * 4 + 3 > surface[x] { skin.panel } else { ui.tokens.PackedColor.default() }
-                if y == 0 && x < label.len() { b.add(mut v, label.byte(x).to_u32(), skin.ink, ground, true); continue }
-                let dots: u32 = 0
-                let ink = skin.track
-                for i in 0..cells.len() {
-                    if cells[i][y][x] != 0 {
-                        if dots == 0 { ink = if i == 0 { trace_ink(skin, x, width) } else { traces[i].ink } }
-                        dots |= cells[i][y][x]
-                    }
-                }
-                let down = x % SQUARE_COLS == SQUARE_COLS - 1
-                let across = (top + y) % SQUARE_ROWS == SQUARE_ROWS - 1
-                b.add(mut v, if dots != 0 { 0x2800 + dots } else if down && across { 0x253c } else if down { 0x2502 } else if across { 0x2500 } else { ' ' }, ink, ground)
-            }
+            for m in line { b.add(mut v, m.char, m.ink, m.ground, m.bold) }
             b.finish(mut v)
         }
     }
 }
+
+/// One character on the paper. The default `ground` is that of the screen.
+@derive(Copy)
+priv struct Mark {
+    char: u32
+    ink: ui.tokens.PackedColor
+    ground: ui.tokens.PackedColor
+    bold: bool = false
+}
+
+/// What is on the paper of one graph, for each line of text.
+priv fn State.sheet(s: State, skin: Skin, label: str, width: u64, height: u64, top: u64) -> Vec<Vec<Mark>> {
+    let traces = if s.pixels { [] } else { s.traces(label, skin, width * 2) }
+    let cells = [trace(s.glided(t.history), t.max, width, height) for t in traces]
+    // How far down each character the first line is, in dots.
+    let surface = [if cells.len() > 0 { surface_at(cells[0], x, height) } else { height * 4 } for x in 0..width]
+    let out: Vec<Vec<Mark>> = []
+    for y in 0..height {
+        let line = Vec.with_capacity<Mark>(width)
+        for x in 0..width {
+            // In `Blood` it is wet below the first line.
+            let ground = if skin.look == .Blood && y * 4 + 3 > surface[x] { skin.panel } else { ui.tokens.PackedColor.default() }
+            if y == 0 && x < label.len() { line.push(Mark { char: label.byte(x).to_u32(), ink: skin.ink, ground, bold: true }); continue }
+            let dots: u32 = 0
+            let ink = skin.track
+            for i in 0..cells.len() {
+                if cells[i][y][x] != 0 {
+                    if dots == 0 { ink = if i == 0 { trace_ink(skin, x, width) } else { traces[i].ink } }
+                    dots |= cells[i][y][x]
+                }
+            }
+            let down = x % SQUARE_COLS == SQUARE_COLS - 1
+            let across = (top + y) % SQUARE_ROWS == SQUARE_ROWS - 1
+            line.push(Mark { char: if dots != 0 { 0x2800 + dots } else if down && across { 0x253c } else if down { 0x2502 } else if across { 0x2500 } else { ' ' }, ink, ground })
+        }
+        out.push(line)
+    }
+    out
+}
+
+/// Draws only the graphs, over those from the last time that the whole screen was drawn. That takes a small part
+/// of the time, because nothing else has to find its place again.
+pub fn State.repaint_papers(s: State, mut rt: tui.Runtime<Msg>) {
+    let skin = s.look.skin()
+    // The line of the screen where the sheet starts. On the dashboard that is the first graph, and on a phone the
+    // line above it.
+    let above: u64 = if s.shows_dashboard(rt.cols, rt.rows) { 0 } else { 1 }
+    let start: Option<u64> = .None
+    for label in PAPERS {
+        let .Some(area) = rt.node_rect(paper_id(label)) else { continue }
+        let y = area.y.to_u64()
+        let from = start ?? y - above
+        start = .Some(from)
+        let lines = s.sheet(skin, label, area.w.to_u64(), area.h.to_u64(), y - from)
+        for at in 0..lines.len() {
+            if y + at >= rt.rows.to_u64() { break }
+            let chars = [terminal.pack_cell_a(m.char, if m.bold { terminal.ATTR_BOLD } else { terminal.Attr { bits: 0 } }, 1) for m in lines[at]]
+            let colors = [m.ink.raw().to_u64() | (if m.ground.is_default() { skin.ground } else { m.ground }).raw().to_u64() << 32 for m in lines[at]]
+            let _ = terminal.put_lanes(mut rt.grid, y + at, area.x.to_u64(), chars, colors)
+        }
+    }
+}
+
+/// Whether the newest point of a graph has yet to get to its place, as far as that shows. A point that moves less
+/// than a dot looks the same all the way.
+pub fn State.is_gliding(s: State, rt: tui.Runtime<Msg>) -> bool {
+    if s.pixels { return false }
+    let skin = s.look.skin()
+    for label in PAPERS {
+        let .Some(area) = rt.node_rect(paper_id(label)) else { continue }
+        for t in s.traces(label, skin, 2) {
+            let glided = s.glided(t.history)
+            if t.history.len() > 0 && dot_of(glided[glided.len() - 1], t.max, area.h.to_u64()) != dot_of(t.history[t.history.len() - 1], t.max, area.h.to_u64()) { return true }
+        }
+    }
+    false
+}
+
+/// How many dots up a value is, on a paper of `height` lines of text.
+priv fn dot_of(value: u64, max: u64, height: u64) -> u64 { std.num.min(value, max) * (height * 4).saturating_sub(1) / std.num.max(max, 1) }
 
 /// The first line of text from the top in which the line shows, counted in dots.
 priv fn surface_at(cells: Vec<Vec<u32>>, x: u64, height: u64) -> u64 {

@@ -410,3 +410,17 @@ test "tapping find starts a search and tapping clear ends it" {
         assert !s.searching && s.query.is_empty() && s.rows.len() == 33
     }
 }
+
+test "words and numbers are read in place" {
+    let at: u64 = 0
+    let text = "  12\t7x\n 18446744073709551616 34"
+    assert next_number(text, mut at) == 12 && next_number(text, mut at) == 0
+    // Too big for a number, and then there is nothing left.
+    assert next_number(text, mut at) == 0 && next_number(text, mut at) == 34 && next_number(text, mut at) == 0
+    assert parse_statm("900 20") == (20, 0) && parse_statm("") == (0, 0)
+    assert parse_memory("MemTotal:       16473216 kB\nHugePages_Total:       0\nMemAvailable:   15000000 kB") == Memory { total_kb: 16_473_216, available_kb: 15_000_000 }
+    // A line that was cut off before the start time is no process.
+    assert parse_pid_stat("7 (a b) c) S 1 7 7 0 -1 4194560 1 0 0 0 3 4 0 0 20 0 2 0") is .None
+    let .Some(stat) = parse_pid_stat("7 (a b) c) S 1 7 7 0 -1 4194560 1 0 0 0 3 4 0 0 20 0 2 0 555 9\n") else { assert false; return }
+    assert stat == PidStat { comm: "a b) c", state: "S", kernel: false, ticks: 7, threads: 2, start: 555 }
+}

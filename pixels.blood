@@ -58,6 +58,12 @@ pub fn Pace.edge(p: Pace, now: u64, step: u64) -> u64 {
     std.num.clamp(edge, (p.last - SPARE + 1) * step, p.last * step)
 }
 
+/// When `edge` changes next, if the samples keep up.
+pub fn Pace.next_move(p: Pace, now: u64, step: u64) -> u64 {
+    let moved = now.saturating_sub(p.origin) * step / GRAPH_NS
+    p.origin + ((moved + 1) * GRAPH_NS + step - 1) / step
+}
+
 /// The size of a character in pixels, or 0 when the terminal doesn't tell.
 @derive(Copy, Eq, Show)
 pub struct Cell {
@@ -87,6 +93,10 @@ priv struct Strip {
     last: u64
     /// The column at the right edge when it was last moved.
     edge: u64 = 0
+    /// Where the lines were in the newest column, and that column from `pack`. A line that stays level has the
+    /// same column again.
+    levels: Vec<Option<u64>> = []
+    column: str = ""
     /// Whether what shows went over the end of the ring, which takes a second part.
     is_split: bool = false
 }
@@ -94,11 +104,23 @@ priv struct Strip {
 priv fn Strip.width(s: Strip) -> u64 { s.area.w.to_u64() * s.cell.width }
 priv fn Strip.height(s: Strip) -> u64 { s.area.h.to_u64() * s.cell.height }
 
+/// Whether new columns are enough to bring this graph up to date.
+priv fn Strip.can_go_on(s: Strip, area: ui.tokens.Area, cell: Cell, look: Look, last: u64) -> bool {
+    s.area == area && s.cell == cell && s.look == look && last >= s.last && last - s.last < SPARE
+}
+
+/// How many samples a graph can hold, of which `SPARE` don't show.
+priv fn samples_in(area: ui.tokens.Area, cell: Cell) -> u64 {
+    let step = cell.dot_step()
+    (area.w.to_u64() * cell.width + step - 1) / step + SPARE
+}
+
 /// Every graph that shows in pixels.
 pub struct Strips {
     priv strips: Vec<Strip> = []
     /// The look whose background the fade has, once the terminal has that image.
     priv fade: Option<Look> = .None
+    priv tables: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
 }
 
 /// Asks whether the terminal knows images. One that doesn't stays silent, and could print the question,
@@ -175,9 +197,16 @@ priv fn fill(mut out: Vec<u8>, width: u64, x: u64, top: u64, across: u64, bottom
     }
 }
 
-/// Adds an order for the terminal with pixels, in parts when they are long.
-priv fn push_image(mut out: std.bytes.Bytes, order: str, pixels: [u8]) {
-    let text = std.enc.base64_str(std.compress.deflate.deflate_zlib_level(pixels, 1), .Standard)
+/// Packs pixels the way the terminal wants them. The `tables` are for the compressor, which would spend more
+/// time on making new ones than on a few columns of pixels.
+priv fn pack(pixels: [u8], mut tables: std.compress.deflate.CompressScratch) -> str {
+    let packed: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(pixels, 1, mut tables, mut packed)
+    std.enc.base64_str(packed, .Standard)
+}
+
+/// Adds an order for the terminal with pixels from `pack`, in parts when they are long.
+priv fn push_image(mut out: std.bytes.Bytes, order: str, text: str) {
     let at: u64 = 0
     while at < text.len() {
         let end = std.num.min(at + 4096, text.len())
@@ -225,7 +254,15 @@ priv fn push_fade(mut out: std.bytes.Bytes, s: Strip) {
     if s.area.h > 1 { push_place(mut out, row + 1, col, "i=$FADE_IMAGE,p=${s.image + 50},x=0,y=0,w=256,h=1,c=$width,r=${s.area.h - 1},z=2") }
 }
 
-/// Brings the graph at `area` up to date with the samples up to `last`.
+/// How many of the newest samples `draw` needs: a few, or all that fit when it has to make a new picture.
+/// Every column also needs the sample before it.
+pub fn Strips.needs(all: Strips, label: str, area: ui.tokens.Area, cell: Cell, look: Look, last: u64) -> u64 {
+    for s in all.strips { if s.label == label && s.can_go_on(area, cell, look, last) { return last - s.last + 1 } }
+    samples_in(area, cell) + 1
+}
+
+/// Brings the graph at `area` up to date with the samples up to `last`. `traces` has as many samples as `needs`
+/// says, or more.
 pub fn Strips.draw(mut all: Strips, mut out: std.bytes.Bytes, label: str, number: u64, area: ui.tokens.Area, cell: Cell, look: Look, traces: Vec<Trace>, last: u64) {
     let height = area.h.to_u64() * cell.height
     let rows = area.h.to_u64()
@@ -234,28 +271,35 @@ pub fn Strips.draw(mut all: Strips, mut out: std.bytes.Bytes, label: str, number
         let s = all.strips[i]
         if s.label != label { continue }
         // Anything else is a new picture.
-        if s.area != area || s.cell != cell || s.look != look || last < s.last || last - s.last >= SPARE { break }
-        for k in s.last..last {
-            let x = k * step % s.ring
-            push_image(mut out, "a=f,r=1,X=1,i=${s.image},x=$x,y=0,s=$step,v=$height", columns(traces, k, k + 1, last, cell, rows, look == .Blood))
+        if !s.can_go_on(area, cell, look, last) { break }
+        let (image, ring, drawn) = (s.image, s.ring, s.last)
+        for k in drawn..last {
+            let x = k * step % ring
+            let levels: Vec<Option<u64>> = []
+            for t in traces { for at in [k, k + 1] { levels.push(level(t, at, last, rows * 4)) } }
+            if all.strips[i].column.is_empty() || all.strips[i].levels != levels {
+                all.strips[i].column = pack(columns(traces, k, k + 1, last, cell, rows, look == .Blood), mut all.tables)
+                all.strips[i].levels = levels
+            }
+            push_image(mut out, "a=f,r=1,X=1,i=$image,x=$x,y=0,s=$step,v=$height", all.strips[i].column)
         }
         all.strips[i].last = last
         return
     }
     all.remove(mut out, label)
-    let samples = (area.w.to_u64() * cell.width + step - 1) / step + SPARE
+    let samples = samples_in(area, cell)
     let s = Strip { label: label.clone(), image: FIRST_IMAGE + number, area, cell, look, step, ring: samples * step, last }
     // The image starts at a multiple of the ring, and the samples can start halfway.
     let split = (last / samples) * samples
-    push_image(mut out, "a=t,i=${s.image},s=${s.ring},v=$height", Vec.filled<u8>(s.ring * height * 4, 0u8))
-    if split > last - samples { push_image(mut out, "a=f,r=1,X=1,i=${s.image},x=${(last - samples) % samples * step},y=0,s=${(split - (last - samples)) * step},v=$height", columns(traces, last - samples, split, last, cell, rows, look == .Blood)) }
-    if last > split { push_image(mut out, "a=f,r=1,X=1,i=${s.image},x=0,y=0,s=${(last - split) * step},v=$height", columns(traces, split, last, last, cell, rows, look == .Blood)) }
+    push_image(mut out, "a=t,i=${s.image},s=${s.ring},v=$height", pack(Vec.filled<u8>(s.ring * height * 4, 0u8), mut all.tables))
+    if split > last - samples { push_image(mut out, "a=f,r=1,X=1,i=${s.image},x=${(last - samples) % samples * step},y=0,s=${(split - (last - samples)) * step},v=$height", pack(columns(traces, last - samples, split, last, cell, rows, look == .Blood), mut all.tables)) }
+    if last > split { push_image(mut out, "a=f,r=1,X=1,i=${s.image},x=0,y=0,s=${(last - split) * step},v=$height", pack(columns(traces, split, last, last, cell, rows, look == .Blood), mut all.tables)) }
     if look == .Blood {
         if all.fade is .None {
             let (red, green, blue) = rgb_of(look.skin().ground)
             let pixels: Vec<u8> = []
             for x in 0..256u64 { for part in [red, green, blue, (DRIED * (255 - x) / 255).to_u8()] { pixels.push(part) } }
-            push_image(mut out, "a=t,i=$FADE_IMAGE,s=256,v=1", pixels)
+            push_image(mut out, "a=t,i=$FADE_IMAGE,s=256,v=1", pack(pixels, mut all.tables))
             all.fade = .Some(look)
         }
         push_fade(mut out, s)
@@ -280,6 +324,11 @@ pub fn Strips.move_to(mut all: Strips, mut out: std.bytes.Bytes, pace: Pace, now
         all.strips[i].edge = edge
         all.strips[i].is_split = first < width
     }
+}
+
+/// When the next graph moves, or the next sample is due when there are no graphs.
+pub fn Strips.next_move(all: Strips, pace: Pace, now: u64) -> u64 {
+    if all.strips.len() == 0 { pace.next() } else { pace.next_move(now, all.strips[0].step) }
 }
 
 /// Takes away the graphs that aren't on screen anymore.

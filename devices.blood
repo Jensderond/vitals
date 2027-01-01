@@ -31,9 +31,10 @@ pub fn parse_net_dev(text: str) -> Traffic {
     for line in text.lines() {
         let colon = line.find(":") ?? 0
         if colon == 0 || !is_network_card(line[0..colon].trim()) { continue }
-        let words = std.text.split_whitespace(line[colon + 1..line.len()])
-        sum.received += number_at(words, 0)
-        sum.sent += number_at(words, 8)
+        let at = colon + 1
+        sum.received += next_number(line, mut at)
+        skip_words(line, mut at, 7)
+        sum.sent += next_number(line, mut at)
     }
     sum
 }

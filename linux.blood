@@ -35,19 +35,22 @@ pub fn words_from(text: str, first: u64, count: u64) -> str {
     std.text.join([words[i].clone() for i in first..first + count], " ")
 }
 
-pub fn read_linux() -> Reading needs { std.sys.Fs } {
+/// `page_kb` is the page size, or 0 to find it out, after which it stays the same. Asking for that takes the
+/// kernel as long as the files of 20 processes.
+pub fn read_linux(mut page_kb: u64) -> Reading needs { std.sys.Fs } {
     let ticks = parse_cpu(read_or_empty("/proc/stat"))
     let uptime = first_word(read_or_empty("/proc/uptime"))
     let uptime_seconds = std.num.parse_u64(uptime[0..uptime.find(".") ?? 0]) ?? 0
     // Processes and cores count the same ticks, and all cores together count one per core.
     let clock = if ticks.len() > 0 { ticks[0].total } else { 0 }
-    let page_kb = parse_page_kb(read_or_empty("/proc/self/smaps"))
+    if page_kb == 0 { page_kb = parse_page_kb(read_or_empty("/proc/self/smaps")) }
     let procs: Vec<ProcReading> = []
     for entry in std.sys.Fs.list("/proc") ?? [] {
         let pid = std.num.parse_u64(entry.name) ?? 0
         if pid == 0 { continue }
         let .Some(stat) = parse_pid_stat(read_or_empty("/proc/$pid/stat")) else { continue }
-        let (resident, shared) = parse_statm(read_or_empty("/proc/$pid/statm"))
+        // Threads of the kernel have no memory of their own.
+        let (resident, shared) = if stat.kernel { (0u64, 0u64) } else { parse_statm(read_or_empty("/proc/$pid/statm")) }
         procs.push(ProcReading {
             pid, start: stat.start, comm: stat.comm.clone(), state: stat.state.clone(),
             threads: stat.threads, time: stat.ticks, clock, kernel: stat.kernel,
